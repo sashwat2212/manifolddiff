@@ -30,6 +30,7 @@ from manifolddiff.io.atlas_builder import (
     build_atlas_bundle,
 )
 from manifolddiff.io.html_report import write_html_report
+from manifolddiff.io.local_viewer import serve_atlas_local
 from manifolddiff.io.parquet_io import (
     read_report_json,
     read_report_parquet,
@@ -346,6 +347,13 @@ def diff_command(  # noqa: PLR0913
             help="Exit with code 2 if max layer msa_distance exceeds this threshold.",
         ),
     ] = None,
+    open_atlas: Annotated[
+        bool,
+        typer.Option(
+            "--open",
+            help="Serve the generated report in the local loopback 3D Atlas viewer.",
+        ),
+    ] = False,
 ) -> None:
     """Run an intrinsic geometry diff and write Schema v1.0 Parquet/JSON artifacts."""
     if (model_a is None) != (model_b is None):
@@ -466,13 +474,63 @@ def diff_command(  # noqa: PLR0913
     )
 
     if fail_on_msa_distance is not None:
-        max_msa = report.max_msa_distance()
-        if max_msa > fail_on_msa_distance:
-            _err_console.print(
-                f"CI gate failed: max msa_distance {max_msa:.4f} > "
-                f"threshold {fail_on_msa_distance:.4f}."
-            )
-            raise typer.Exit(code=2)
+        _enforce_msa_gate(report, fail_on_msa_distance)
+
+    if open_atlas:
+        try:
+            serve_atlas_local(out, port=0, open_browser=True)
+        except (FileNotFoundError, ValueError, OSError) as exc:
+            _err_console.print(f"Local Atlas viewer failed: {exc}")
+            raise typer.Exit(code=1) from exc
+
+
+def _enforce_msa_gate(report: DiffReport, threshold: float) -> None:
+    max_msa = report.max_msa_distance()
+    if max_msa > threshold:
+        _err_console.print(
+            f"CI gate failed: max msa_distance {max_msa:.4f} > threshold {threshold:.4f}."
+        )
+        raise typer.Exit(code=2)
+
+
+@app.command("serve")
+def serve_command(
+    report_dir: Annotated[
+        Path,
+        typer.Argument(
+            exists=True,
+            file_okay=False,
+            dir_okay=True,
+            readable=True,
+            help=(
+                "Prebuilt Atlas directory (manifest.json) or raw diff report dir (layers.parquet)."
+            ),
+        ),
+    ],
+    *,
+    port: Annotated[
+        int,
+        typer.Option(
+            "--port",
+            min=0,
+            max=65535,
+            help="Loopback port on 127.0.0.1 (0 picks an ephemeral free port).",
+        ),
+    ] = 0,
+    no_browser: Annotated[
+        bool,
+        typer.Option(
+            "--no-browser",
+            help="Do not open a browser window automatically.",
+        ),
+    ] = False,
+) -> None:
+    """Serve a ManifoldDiff report or Atlas bundle locally on 127.0.0.1."""
+    try:
+        serve_atlas_local(report_dir, port=port, open_browser=not no_browser)
+    except (FileNotFoundError, ValueError, OSError) as exc:
+        _err_console.print(f"Local Atlas viewer failed: {exc}")
+        raise typer.Exit(code=1) from exc
 
 
 def _load_report_file(report_path: Path) -> DiffReport:
@@ -559,13 +617,7 @@ def inspect_report(
         _console.print(table)
 
     if fail_on_msa_distance is not None:
-        max_msa = report.max_msa_distance()
-        if max_msa > fail_on_msa_distance:
-            _err_console.print(
-                f"CI gate failed: max msa_distance {max_msa:.4f} > "
-                f"threshold {fail_on_msa_distance:.4f}."
-            )
-            raise typer.Exit(code=2)
+        _enforce_msa_gate(report, fail_on_msa_distance)
 
 
 @app.command("export")

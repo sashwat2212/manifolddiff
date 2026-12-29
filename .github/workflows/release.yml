@@ -22,12 +22,43 @@ jobs:
         with:
           persist-credentials: false
 
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: ui/package-lock.json
+
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: false
 
+      - name: Build and sync stripped 3D Atlas UI bundle
+        run: |
+          npm --prefix ui ci
+          npm --prefix ui run build
+          python3 scripts/sync_ui_wheel.py
+          python3 scripts/sync_ui_wheel.py --check
+
       - name: Build wheel and sdist
         run: uv build
+
+      - name: Verify bundled Atlas UI inside wheel
+        run: |
+          python3 - <<'PY'
+          import pathlib, zipfile
+          wheels = sorted(pathlib.Path("dist").glob("*.whl"))
+          assert len(wheels) == 1, f"Expected 1 wheel, found {wheels}"
+          with zipfile.ZipFile(wheels[0]) as zf:
+              names = set(zf.namelist())
+          assert "manifolddiff/_atlas_ui/index.html" in names, "Missing _atlas_ui/index.html in wheel"
+          assert any(n.startswith("manifolddiff/_atlas_ui/assets/") and n.endswith(".js") for n in names), (
+              "Missing _atlas_ui/assets/*.js in wheel"
+          )
+          for forbidden in ("data/", "og-card.png", "_headers", "cf-analytics.js"):
+              assert not any(f"manifolddiff/_atlas_ui/{forbidden}" in n for n in names), (
+                  f"Forbidden asset {forbidden} leaked into wheel"
+              )
+          PY
 
       - name: Verify distribution metadata
         run: uvx twine check dist/*
@@ -45,6 +76,19 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: ui/package-lock.json
+
+      - name: Build and verify stripped 3D Atlas UI bundle
+        run: |
+          npm --prefix ui ci
+          npm --prefix ui run build
+          python3 scripts/sync_ui_wheel.py
+          python3 scripts/sync_ui_wheel.py --check
 
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
