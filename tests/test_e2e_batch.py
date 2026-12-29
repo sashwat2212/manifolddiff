@@ -19,12 +19,27 @@ from manifolddiff.io.parquet_io import read_report_parquet
 from manifolddiff.io.schema import AtlasManifest
 from scripts.e2e.benchmark_triton import main as benchmark_main
 from scripts.e2e.benchmark_triton import run_benchmark
+from scripts.e2e.build_leaderboard import (
+    build_leaderboard,
+    compute_correlations,
+    compute_pearson,
+    compute_spearman,
+    update_sha256sums_with_file,
+)
 from scripts.e2e.e2e_killswitch import (
     E2EKillSwitchConfig,
+    TerminationResult,
     terminate_e2e_node,
     upload_dir_to_hf,
     upload_dir_to_r2,
     zero_resource_audit_checklist,
+)
+from scripts.e2e.eval_downstream import (
+    DEFAULT_EVAL_BIN,
+    compute_wikitext2_ppl,
+    parse_lm_eval_results,
+    run_lm_eval,
+    scrub_eval_env,
 )
 from scripts.e2e.run_atlas_batch import (
     CONVNEXT_MODEL_ID,
@@ -35,8 +50,17 @@ from scripts.e2e.run_atlas_batch import (
     QWEN_INSTRUCT_MODEL_ID,
     resolve_vision_pair,
     run_batch,
+    verify_sha256sums,
 )
 from scripts.e2e.run_atlas_batch import main as batch_main
+from scripts.e2e.run_v030_quant_study import (
+    V030_STUDY_IDS,
+    V030_STUDY_SPECS,
+    RuntimeWatchdog,
+    prune_hf_cache_for_repo,
+    run_v030_batch,
+)
+from scripts.e2e.run_v030_quant_study import main as v030_main
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
@@ -576,3 +600,645 @@ def test_upload_dir_to_hf_forwards_path_in_repo_and_ignore_patterns(
     assert len(recorded_uploads) == 1
     assert recorded_uploads[0]["path_in_repo"] == "reports/study-1"
     assert recorded_uploads[0]["ignore_patterns"] == [".completed.json"]
+
+
+# ---------------------------------------------------------------------------
+# Task 8: v0.3.0 Dual-Venv E2E 7B Runner, Secret-Scrubbed Eval & Leaderboard
+# ---------------------------------------------------------------------------
+
+_EXPECTED_LEADERBOARD_TOP_KEYS = {
+    "schema_version",
+    "generated_at_utc",
+    "anchor_model",
+    "gpu",
+    "correlations",
+    "entries",
+}
+_EXPECTED_CORRELATION_KEYS = {
+    "ppl_vs_gsm8k_pearson",
+    "ppl_vs_gsm8k_spearman",
+    "d_sr_vs_gsm8k_pearson",
+    "d_sr_vs_gsm8k_spearman",
+}
+_EXPECTED_ENTRY_KEYS = {
+    "study_id",
+    "variant",
+    "family",
+    "bits",
+    "vram_gb",
+    "wikitext2_ppl",
+    "ppl_delta",
+    "gsm8k_acc",
+    "gsm8k_delta",
+    "humaneval_pass1",
+    "humaneval_delta",
+    "mean_cka",
+    "mean_msa_distance",
+    "peak_msa_distance",
+    "max_divergence_gap",
+    "ad_backend",
+    "degenerate_layers",
+    "notes",
+}
+
+
+def test_scrub_eval_env_strips_all_secrets_and_preserves_safe_vars(tmp_path: Path) -> None:
+    hf_cache_dir = str(tmp_path / "hf-cache")
+    dirty = {
+        "PATH": "/opt/venv-eval/bin:/usr/bin",
+        "HOME": "/root",
+        "CUDA_VISIBLE_DEVICES": "0",
+        "HF_HOME": hf_cache_dir,
+        "HF_ALLOW_CODE_EVAL": "1",
+        "E2E_API_KEY": "secret-e2e-key",
+        "E2E_AUTH_TOKEN": "secret-e2e-auth",
+        "E2E_PROJECT_ID": "proj-secret",
+        "E2E_NODE_ID": "node-secret",
+        "E2E_CUSTOM_FLAG": "strip-me",
+        "HF_TOKEN": "hf_secret_token",
+        "HUGGING_FACE_HUB_TOKEN": "hf_hub_secret",
+        "R2_ACCOUNT_ID": "acct-secret",
+        "R2_ACCESS_KEY_ID": "r2-key",
+        "R2_SECRET_ACCESS_KEY": "r2-secret",
+        "R2_BUCKET": "my-bucket",
+        "CLOUDFLARE_API_TOKEN": "cf-secret",
+        "hf_token": "lowercase-secret",
+        "r2_endpoint": "lowercase-r2",
+    }
+
+    cleaned = scrub_eval_env(dirty)
+
+    assert cleaned["PATH"] == "/opt/venv-eval/bin:/usr/bin"
+    assert cleaned["HOME"] == "/root"
+    assert cleaned["CUDA_VISIBLE_DEVICES"] == "0"
+    assert cleaned["HF_HOME"] == hf_cache_dir
+    assert cleaned["HF_ALLOW_CODE_EVAL"] == "1"
+    for key in (
+        "E2E_API_KEY",
+        "E2E_AUTH_TOKEN",
+        "E2E_PROJECT_ID",
+        "E2E_NODE_ID",
+        "E2E_CUSTOM_FLAG",
+        "HF_TOKEN",
+        "HUGGING_FACE_HUB_TOKEN",
+        "R2_ACCOUNT_ID",
+        "R2_ACCESS_KEY_ID",
+        "R2_SECRET_ACCESS_KEY",
+        "R2_BUCKET",
+        "CLOUDFLARE_API_TOKEN",
+        "hf_token",
+        "r2_endpoint",
+    ):
+        assert key not in cleaned
+    # Original mapping must never be mutated.
+    assert "E2E_API_KEY" in dirty
+
+
+class _TinyCausalLM(nn.Module):
+    def __init__(self, vocab_size: int = 16, d_model: int = 8) -> None:
+        super().__init__()
+        gen = torch.Generator().manual_seed(7)
+        self.emb = nn.Embedding(vocab_size, d_model)
+        self.proj = nn.Linear(d_model, vocab_size)
+        with torch.no_grad():
+            self.emb.weight.normal_(0.0, 1.0, generator=gen)
+            self.proj.weight.normal_(0.0, 0.25, generator=gen)
+            self.proj.bias.zero_()
+
+    def forward(self, input_ids: torch.Tensor) -> SimpleNamespace:
+        return SimpleNamespace(logits=self.proj(self.emb(input_ids)))
+
+
+class _TinyTokenizer:
+    def __call__(
+        self,
+        text: str,
+        *,
+        return_tensors: str = "pt",
+        add_special_tokens: bool = False,
+    ) -> dict[str, torch.Tensor]:
+        _ = (return_tensors, add_special_tokens)
+        ids = [(ord(ch) % 16) for ch in text]
+        return {"input_ids": torch.tensor([ids], dtype=torch.long)}
+
+
+def test_compute_wikitext2_ppl_float64_sliding_window() -> None:
+    model = _TinyCausalLM(vocab_size=16, d_model=8).eval()
+    tokenizer = _TinyTokenizer()
+    sample_texts = ["abcdefghij", "klmnopqrstuv"]
+    joined = "\n\n".join(sample_texts)
+
+    ppl_windowed = compute_wikitext2_ppl(
+        model,
+        tokenizer,
+        max_length=10,
+        stride=4,
+        texts=sample_texts,
+        device="cpu",
+    )
+    assert ppl_windowed > 1.0
+    assert torch.isfinite(torch.tensor(ppl_windowed))
+
+    # Full-window reference (single window covering the entire sequence) in float64.
+    ids = tokenizer(joined)["input_ids"]
+    with torch.no_grad():
+        logits = model(ids).logits.to(torch.float64)
+        shift_logits = logits[:, :-1, :].reshape(-1, 16)
+        shift_labels = ids[:, 1:].reshape(-1)
+        expected_nll = float(
+            torch.nn.functional.cross_entropy(shift_logits, shift_labels, reduction="mean").item()
+        )
+    expected_ppl = float(torch.exp(torch.tensor(expected_nll, dtype=torch.float64)).item())
+
+    ppl_full = compute_wikitext2_ppl(
+        model,
+        tokenizer,
+        max_length=64,
+        stride=16,
+        texts=sample_texts,
+        device="cpu",
+    )
+    assert ppl_full == pytest.approx(expected_ppl, rel=1e-10, abs=1e-10)
+    # Float32 GEMM batch-shape rounding introduces ~1e-7 logit diff across window lengths.
+    assert ppl_windowed == pytest.approx(expected_ppl, rel=1e-6, abs=1e-6)
+
+    # In float64, sliding-window accumulation matches the full-sequence reference to ~1e-12.
+    model_f64 = model.double()
+    with torch.no_grad():
+        logits_f64 = model_f64(ids).logits
+        expected_nll_f64 = float(
+            torch.nn.functional.cross_entropy(
+                logits_f64[:, :-1, :].reshape(-1, 16),
+                ids[:, 1:].reshape(-1),
+                reduction="mean",
+            ).item()
+        )
+    expected_ppl_f64 = float(torch.exp(torch.tensor(expected_nll_f64, dtype=torch.float64)).item())
+    ppl_windowed_f64 = compute_wikitext2_ppl(
+        model_f64,
+        tokenizer,
+        max_length=10,
+        stride=4,
+        texts=sample_texts,
+        device="cpu",
+    )
+    assert ppl_windowed_f64 == pytest.approx(expected_ppl_f64, rel=1e-12, abs=1e-12)
+
+
+def test_run_lm_eval_uses_scrubbed_env_and_parses_results(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: list[dict[str, object]] = []
+    out_dir = tmp_path / "lm_eval_out"
+
+    def _fake_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
+        captured.append({"cmd": cmd, "kwargs": kwargs})
+        out_dir.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "results": {
+                "gsm8k": {"exact_match,strict-match": 0.875},
+                "humaneval": {"pass@1,create_test": 0.75},
+            }
+        }
+        (out_dir / "results_2026-12-29.json").write_text(json.dumps(payload), encoding="utf-8")
+        return SimpleNamespace(returncode=0, stdout="ok", stderr="")
+
+    monkeypatch.setattr("scripts.e2e.eval_downstream.subprocess.run", _fake_run)
+
+    raw_env = {
+        "PATH": "/opt/venv-eval/bin:/usr/bin",
+        "E2E_API_KEY": "must-strip",
+        "E2E_AUTH_TOKEN": "must-strip",
+        "E2E_PROJECT_ID": "must-strip",
+        "E2E_NODE_ID": "must-strip",
+        "HF_TOKEN": "must-strip",
+        "HUGGING_FACE_HUB_TOKEN": "must-strip",
+        "R2_SECRET_ACCESS_KEY": "must-strip",
+        "CLOUDFLARE_API_TOKEN": "must-strip",
+    }
+    scores = run_lm_eval(
+        model_args="pretrained=Qwen/Qwen2.5-7B-Instruct",
+        output_dir=out_dir,
+        tasks=("gsm8k", "humaneval"),
+        eval_bin=DEFAULT_EVAL_BIN,
+        limit=8,
+        env=raw_env,
+        dry_run=False,
+    )
+
+    assert len(captured) == 1
+    cmd = cast("list[str]", captured[0]["cmd"])
+    kwargs = cast("dict[str, object]", captured[0]["kwargs"])
+    child_env = cast("dict[str, str]", kwargs["env"])
+    assert cmd[0] == DEFAULT_EVAL_BIN
+    assert "--confirm_run_unsafe_code" in cmd
+    assert "--limit" in cmd
+    assert "8" in cmd
+    assert kwargs.get("shell", False) is False
+    assert child_env["HF_ALLOW_CODE_EVAL"] == "1"
+    for secret_key in (
+        "E2E_API_KEY",
+        "E2E_AUTH_TOKEN",
+        "E2E_PROJECT_ID",
+        "E2E_NODE_ID",
+        "HF_TOKEN",
+        "HUGGING_FACE_HUB_TOKEN",
+        "R2_SECRET_ACCESS_KEY",
+        "CLOUDFLARE_API_TOKEN",
+    ):
+        assert secret_key not in child_env
+
+    assert scores.gsm8k_acc == pytest.approx(87.5)
+    assert scores.humaneval_pass1 == pytest.approx(75.0)
+    reparsed = parse_lm_eval_results(out_dir)
+    assert reparsed == scores
+
+
+def _write_mock_study_summary(  # noqa: PLR0913
+    atlas_dir: Path,
+    study_id: str,
+    *,
+    mean_cka: float,
+    mean_msa: float,
+    peak_msa: float,
+    max_gap: float,
+    ad_backend: str = "central_fd",
+    degenerate_flags: tuple[bool, ...] = (False, False),
+) -> Path:
+    study_dir = atlas_dir / study_id
+    study_dir.mkdir(parents=True, exist_ok=True)
+    summary = {
+        "schema_version": "1.0.0",
+        "study_id": study_id,
+        "title": study_id,
+        "description": "mock",
+        "provenance": {"ad_backend": ad_backend},
+        "metrics_summary": {
+            "layer_count": len(degenerate_flags),
+            "sample_count": 4,
+            "max_msa_distance": peak_msa,
+            "mean_msa_distance": mean_msa,
+            "mean_msa_similarity": 1.0 - mean_msa,
+            "mean_cka_linear": mean_cka,
+            "max_divergence_gap": max_gap,
+            "top_distorted_layer_names": ["layer0"],
+        },
+        "layers": [
+            {"layer_idx": idx, "degenerate_flag": flag} for idx, flag in enumerate(degenerate_flags)
+        ],
+    }
+    path = study_dir / "summary.json"
+    path.write_text(json.dumps(summary), encoding="utf-8")
+    return path
+
+
+def test_build_leaderboard_correlations_schema_parity_and_sha256sums(tmp_path: Path) -> None:
+    # Exact correlation math including ties and degenerate zero-variance vectors.
+    assert compute_pearson([1.0, 2.0, 3.0], [2.0, 4.0, 6.0]) == pytest.approx(1.0)
+    assert compute_pearson([1.0, 2.0, 3.0], [6.0, 4.0, 2.0]) == pytest.approx(-1.0)
+    assert compute_pearson([5.0, 5.0, 5.0], [1.0, 2.0, 3.0]) is None
+    assert compute_pearson([1.0], [2.0]) is None
+    assert compute_spearman([1.0, 2.0, 2.0, 4.0], [10.0, 20.0, 20.0, 40.0]) == pytest.approx(1.0)
+    assert compute_spearman([1.0, 2.0, 3.0, 4.0], [40.0, 20.0, 30.0, 10.0]) == pytest.approx(-0.8)
+
+    atlas_dir = tmp_path / "atlas"
+    evals_dir = tmp_path / "evals"
+    evals_dir.mkdir(parents=True)
+    atlas_dir.mkdir(parents=True)
+    manifest_file = atlas_dir / "manifest.json"
+    manifest_file.write_text("{}", encoding="utf-8")
+    sums_file = atlas_dir / "SHA256SUMS.txt"
+    sums_file.write_text(
+        f"{hashlib.sha256(b'{}').hexdigest()}  manifest.json\n",
+        encoding="utf-8",
+    )
+
+    _write_mock_study_summary(
+        atlas_dir,
+        "qwen7b-bf16-vs-w8a8",
+        mean_cka=0.98,
+        mean_msa=0.10,
+        peak_msa=0.20,
+        max_gap=0.15,
+        degenerate_flags=(False, False),
+    )
+    _write_mock_study_summary(
+        atlas_dir,
+        "qwen7b-bf16-vs-nf4",
+        mean_cka=0.90,
+        mean_msa=0.40,
+        peak_msa=0.60,
+        max_gap=0.50,
+        degenerate_flags=(True, False),
+    )
+    _write_mock_study_summary(
+        atlas_dir,
+        "qwen7b-bf16-vs-gguf-q2k",
+        mean_cka=0.70,
+        mean_msa=0.75,
+        peak_msa=0.95,
+        max_gap=0.80,
+        degenerate_flags=(True, True),
+    )
+    _write_mock_study_summary(
+        atlas_dir,
+        "qwen7b-base-vs-instruct",
+        mean_cka=0.92,
+        mean_msa=0.25,
+        peak_msa=0.45,
+        max_gap=0.30,
+        ad_backend="exact_dual_jvp",
+        degenerate_flags=(False, False),
+    )
+
+    anchor_eval = {
+        "variant": "bf16-anchor",
+        "family": "quantization",
+        "bits": 16.0,
+        "vram_gb": 15.2,
+        "wikitext2_ppl": 6.0,
+        "gsm8k_acc": 90.0,
+        "humaneval_pass1": 80.0,
+        "notes": "BF16 anchor",
+    }
+    (evals_dir / "anchor.json").write_text(json.dumps(anchor_eval), encoding="utf-8")
+
+    eval_payloads = {
+        "qwen7b-bf16-vs-w8a8": {
+            "study_id": "qwen7b-bf16-vs-w8a8",
+            "variant": "w8a8",
+            "family": "quantization",
+            "bits": 8.0,
+            "vram_gb": 8.2,
+            "wikitext2_ppl": 6.1,
+            "gsm8k_acc": 88.0,
+            "humaneval_pass1": 78.0,
+            "notes": "INT8 control",
+        },
+        "qwen7b-bf16-vs-nf4": {
+            "study_id": "qwen7b-bf16-vs-nf4",
+            "variant": "nf4-bnb",
+            "family": "quantization",
+            "bits": 4.0,
+            "vram_gb": 5.4,
+            "wikitext2_ppl": 6.5,
+            "gsm8k_acc": 78.0,
+            "humaneval_pass1": 70.0,
+            "notes": "NF4 warp",
+        },
+        "qwen7b-bf16-vs-gguf-q2k": {
+            "study_id": "qwen7b-bf16-vs-gguf-q2k",
+            "variant": "gguf-q2k",
+            "family": "quantization",
+            "bits": 2.5,
+            "vram_gb": 3.1,
+            "wikitext2_ppl": 9.8,
+            "gsm8k_acc": 35.0,
+            "humaneval_pass1": 22.0,
+            "notes": "2-bit collapse",
+        },
+        "qwen7b-base-vs-instruct": {
+            "study_id": "qwen7b-base-vs-instruct",
+            "variant": "base-vs-instruct",
+            "family": "lineage",
+            "bits": 16.0,
+            "vram_gb": 15.2,
+            "wikitext2_ppl": None,
+            "gsm8k_acc": None,
+            "humaneval_pass1": None,
+            "notes": "lineage shift",
+        },
+    }
+    for sid, rec in eval_payloads.items():
+        (evals_dir / f"{sid}.json").write_text(json.dumps(rec), encoding="utf-8")
+
+    out_path = atlas_dir / "leaderboard.json"
+    dataset = build_leaderboard(
+        atlas_dir=atlas_dir,
+        evals_dir=evals_dir,
+        out_path=out_path,
+        anchor_model="Qwen/Qwen2.5-7B-Instruct",
+        gpu="NVIDIA A100-SXM4-80GB",
+        anchor_eval_path=evals_dir / "anchor.json",
+    )
+
+    assert out_path.is_file()
+    raw = json.loads(out_path.read_text(encoding="utf-8"))
+    assert set(raw.keys()) == _EXPECTED_LEADERBOARD_TOP_KEYS
+    assert set(raw["correlations"].keys()) == _EXPECTED_CORRELATION_KEYS
+    assert raw["schema_version"] == "1.0.0"
+    assert len(raw["entries"]) == 5
+    for entry in raw["entries"]:
+        assert set(entry.keys()) == _EXPECTED_ENTRY_KEYS
+
+    corrs = cast("dict[str, float | None]", dataset["correlations"])
+    assert corrs["d_sr_vs_gsm8k_spearman"] == pytest.approx(-1.0)
+    assert corrs["ppl_vs_gsm8k_spearman"] == pytest.approx(-1.0)
+    assert compute_correlations(raw["entries"]) == corrs
+
+    nf4_row = next(e for e in raw["entries"] if e["study_id"] == "qwen7b-bf16-vs-nf4")
+    assert nf4_row["ppl_delta"] == pytest.approx(0.5)
+    assert nf4_row["gsm8k_delta"] == pytest.approx(-12.0)
+    assert nf4_row["humaneval_delta"] == pytest.approx(-10.0)
+    assert nf4_row["degenerate_layers"] == 1
+
+    # SHA256SUMS.txt includes leaderboard.json idempotently and verifies cleanly.
+    update_sha256sums_with_file(sums_file, out_path, atlas_dir)
+    lines = [line for line in sums_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+    lb_lines = [line for line in lines if line.endswith("  leaderboard.json")]
+    assert len(lb_lines) == 1
+    assert verify_sha256sums(sums_file, atlas_dir) == 2
+
+    # Invalid study_id traversal fails closed.
+    bad_eval = dict(eval_payloads["qwen7b-bf16-vs-nf4"], study_id="../escape")
+    (evals_dir / "qwen7b-bf16-vs-nf4.json").write_text(json.dumps(bad_eval), encoding="utf-8")
+    with pytest.raises(ValueError, match="study_id"):
+        build_leaderboard(
+            atlas_dir=atlas_dir,
+            evals_dir=evals_dir,
+            out_path=out_path,
+            anchor_model="Qwen/Qwen2.5-7B-Instruct",
+            gpu="NVIDIA A100-SXM4-80GB",
+        )
+
+
+def test_prune_hf_cache_for_repo_safe_pruning_and_traversal_guard(tmp_path: Path) -> None:
+    hf_home = tmp_path / "hf_home"
+    hub_dir = hf_home / "hub"
+    target_dir = hub_dir / "models--org--model-a" / "snapshots" / "abc"
+    keep_dir = hub_dir / "models--org--model-b" / "snapshots" / "def"
+    outside_dir = tmp_path / "outside_secret"
+    target_dir.mkdir(parents=True)
+    keep_dir.mkdir(parents=True)
+    outside_dir.mkdir(parents=True)
+    (target_dir / "weights.safetensors").write_bytes(b"x" * 1024)
+    (keep_dir / "weights.safetensors").write_bytes(b"y" * 512)
+    (outside_dir / "keep.txt").write_text("do-not-delete", encoding="utf-8")
+
+    # Symlink masquerading as a cached repo must never follow outside hub_dir.
+    symlink_repo = hub_dir / "models--org--symlink-evil"
+    symlink_repo.symlink_to(outside_dir)
+
+    reclaimed = prune_hf_cache_for_repo("org/model-a", hf_home=hf_home)
+    assert reclaimed == 1024
+    assert not (hub_dir / "models--org--model-a").exists()
+    assert (keep_dir / "weights.safetensors").is_file()
+
+    reclaimed_symlink = prune_hf_cache_for_repo("org/symlink-evil", hf_home=hf_home)
+    assert reclaimed_symlink == 0
+    assert (outside_dir / "keep.txt").is_file()
+
+    with pytest.raises(ValueError, match="Invalid Hugging Face repo_id"):
+        prune_hf_cache_for_repo("../evil/repo", hf_home=hf_home)
+
+
+def test_v030_atomic_resume_skips_completed_studies(tmp_path: Path) -> None:
+    out_dir = tmp_path / "v030_resume"
+    s1, s2, s3 = V030_STUDY_IDS[0], V030_STUDY_IDS[1], V030_STUDY_IDS[2]
+
+    res1 = run_v030_batch(
+        out_dir=out_dir,
+        study_ids=[s1, s2],
+        dry_run=True,
+        seed=42,
+        allow_poweroff_fallback=False,
+    )
+    assert res1.completed_studies == [s1, s2]
+    assert res1.skipped_studies == []
+
+    layers_s1 = out_dir / "reports" / s1 / "layers.parquet"
+    mtime_s1 = layers_s1.stat().st_mtime_ns
+    time.sleep(0.02)
+
+    res2 = run_v030_batch(
+        out_dir=out_dir,
+        study_ids=[s1, s2, s3],
+        dry_run=True,
+        seed=42,
+        allow_poweroff_fallback=False,
+    )
+    assert res2.skipped_studies == [s1, s2]
+    assert res2.completed_studies == [s3]
+    assert layers_s1.stat().st_mtime_ns == mtime_s1
+    assert (out_dir / "reports" / s3 / ".completed.json").is_file()
+
+
+def test_runtime_watchdog_fires_terminate_e2e_node_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[dict[str, object]] = []
+    fired = threading.Event()
+
+    def _fake_terminate(
+        cfg: E2EKillSwitchConfig,
+        *,
+        dry_run: bool = False,
+        allow_poweroff_fallback: bool = True,
+    ) -> TerminationResult:
+        calls.append(
+            {
+                "node_id": cfg.node_id,
+                "dry_run": dry_run,
+                "allow_poweroff_fallback": allow_poweroff_fallback,
+            }
+        )
+        fired.set()
+        return TerminationResult(
+            api_terminated=True,
+            attempts=1,
+            status_code=200,
+            poweroff_fallback_triggered=False,
+            message="terminated",
+        )
+
+    monkeypatch.setattr("scripts.e2e.run_v030_quant_study.terminate_e2e_node", _fake_terminate)
+
+    ks_cfg = E2EKillSwitchConfig(
+        api_key="k",
+        auth_token="t",  # noqa: S106
+        project_id="p",
+        node_id="watchdog-node",
+    )
+    with RuntimeWatchdog(max_runtime_s=0.05, kill_switch_cfg=ks_cfg, dry_run=False) as wd:
+        assert fired.wait(timeout=2.0)
+        # Subsequent manual trigger must be idempotent (single terminate call).
+        wd.trigger_once()
+
+    assert len(calls) == 1
+    assert calls[0]["node_id"] == "watchdog-node"
+
+    # Normal exit before expiry cancels the timer cleanly.
+    calls.clear()
+    with RuntimeWatchdog(max_runtime_s=5.0, kill_switch_cfg=ks_cfg, dry_run=False):
+        pass
+    time.sleep(0.05)
+    assert calls == []
+
+
+def test_v030_pinned_study_ids_and_smoke_check_dry_run(tmp_path: Path) -> None:
+    expected_ids = (
+        "qwen7b-bf16-vs-nf4",
+        "qwen7b-bf16-vs-w8a8",
+        "qwen7b-bf16-vs-fp8",
+        "qwen7b-bf16-vs-w4a16",
+        "qwen7b-bf16-vs-gptq-int4",
+        "qwen7b-bf16-vs-gguf-q4km",
+        "qwen7b-bf16-vs-gguf-q2k",
+        "qwen7b-math-vs-r1-distill",
+        "r1-distill-7b-bf16-vs-nf4",
+        "qwen7b-instruct-vs-abliterated",
+        "qwen7b-base-vs-instruct",
+    )
+    assert tuple(spec.study_id for spec in V030_STUDY_SPECS) == expected_ids
+    assert set(V030_STUDY_IDS) == set(expected_ids)
+    assert len(V030_STUDY_IDS) == 11
+
+    by_id = {spec.study_id: spec for spec in V030_STUDY_SPECS}
+    assert by_id["qwen7b-math-vs-r1-distill"].model_a.repo_or_path == "Qwen/Qwen2.5-Math-7B"
+    assert (
+        by_id["qwen7b-math-vs-r1-distill"].model_b.repo_or_path
+        == "deepseek-ai/DeepSeek-R1-Distill-Qwen-7B"
+    )
+    assert by_id["qwen7b-bf16-vs-gguf-q4km"].model_b.gguf_file == "Qwen2.5-7B-Instruct-Q4_K_M.gguf"
+    assert by_id["qwen7b-bf16-vs-gguf-q2k"].model_b.gguf_file == "Qwen2.5-7B-Instruct-Q2_K.gguf"
+    assert by_id["qwen7b-bf16-vs-nf4"].model_b.quantize_nf4 is True
+
+    out_dir = tmp_path / "smoke_dry"
+    rc = v030_main(["--smoke-check", "--dry-run", "--out", str(out_dir)])
+    assert rc == 0
+    smoke_json = json.loads((out_dir / "smoke_check.json").read_text(encoding="utf-8"))
+    assert len(smoke_json["checks"]) == 6
+    assert smoke_json["overall_ok"] is True
+
+
+def test_v030_quant_study_dry_run_end_to_end(tmp_path: Path) -> None:
+    out_dir = tmp_path / "v030_dry_run"
+    rc = v030_main(["--dry-run", "--out", str(out_dir), "--seed", "42"])
+    assert rc == 0
+
+    atlas_dir = out_dir / "atlas"
+    manifest = AtlasManifest.model_validate_json(
+        (atlas_dir / "manifest.json").read_text(encoding="utf-8")
+    )
+    assert manifest.study_count == 11
+    assert {entry.study_id for entry in manifest.studies} == set(V030_STUDY_IDS)
+
+    lb_path = atlas_dir / "leaderboard.json"
+    assert lb_path.is_file()
+    lb_payload = json.loads(lb_path.read_text(encoding="utf-8"))
+    assert set(lb_payload.keys()) == _EXPECTED_LEADERBOARD_TOP_KEYS
+    assert set(lb_payload["correlations"].keys()) == _EXPECTED_CORRELATION_KEYS
+    assert len(lb_payload["entries"]) == 12  # 11 studies + BF16 anchor
+    for entry in lb_payload["entries"]:
+        assert set(entry.keys()) == _EXPECTED_ENTRY_KEYS
+
+    for sid in V030_STUDY_IDS:
+        assert (out_dir / "reports" / sid / ".completed.json").is_file()
+        study_atlas = atlas_dir / sid
+        assert verify_sha256sums(study_atlas / "SHA256SUMS.txt", study_atlas) == 4
+
+    root_count = verify_sha256sums(atlas_dir / "SHA256SUMS.txt", atlas_dir)
+    assert root_count >= 11 * 5 + 2  # 11 studies * 5 files + manifest.json + leaderboard.json
+    sums_text = (atlas_dir / "SHA256SUMS.txt").read_text(encoding="utf-8")
+    assert "  leaderboard.json" in sums_text
