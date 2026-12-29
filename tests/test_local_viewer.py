@@ -192,6 +192,33 @@ def test_resolve_local_request_data_analytics_and_methods(tmp_path: Path) -> Non
         assert favicon.status == 204
         assert favicon.body == b""
 
+        # GET /data/leaderboard.json -> 204 when absent (avoids browser 404 console error),
+        # 200 application/json when present
+        lb_absent = resolve_local_request(
+            "GET", "/data/leaderboard.json", ui_root=ui_root, data_root=data_root
+        )
+        assert lb_absent.status == 204
+        assert lb_absent.body == b""
+        lb_absent_hdrs = _headers_dict(lb_absent.headers)
+        assert lb_absent_hdrs["content-type"] == "application/json; charset=utf-8"
+        assert lb_absent_hdrs["x-content-type-options"] == "nosniff"
+        assert "content-length" not in lb_absent_hdrs
+
+        lb_payload = json.dumps({"schema_version": "1.0.0", "entries": []})
+        (data_root / "leaderboard.json").write_text(lb_payload, encoding="utf-8")
+        lb_present = resolve_local_request(
+            "GET", "/data/leaderboard.json", ui_root=ui_root, data_root=data_root
+        )
+        assert lb_present.status == 200
+        assert _headers_dict(lb_present.headers)["content-type"] == (
+            "application/json; charset=utf-8"
+        )
+        assert json.loads(lb_present.body.decode("utf-8")) == {
+            "schema_version": "1.0.0",
+            "entries": [],
+        }
+        (data_root / "leaderboard.json").unlink()
+
         # POST / -> 405 Method Not Allowed
         for bad_method in ("POST", "PUT", "DELETE", "PATCH"):
             disallowed = resolve_local_request(

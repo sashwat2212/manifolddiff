@@ -204,7 +204,11 @@ def resolve_local_request(
     for prefix, root in (("/data", data_root), ("/assets", ui_root / "assets")):
         if decoded == prefix or decoded.startswith(f"{prefix}/"):
             rel = decoded[len(prefix) + 1 :] if decoded.startswith(f"{prefix}/") else ""
-            return _serve_jailed_static(root, rel, head_only=head_only)
+            resp = _serve_jailed_static(root, rel, head_only=head_only)
+            if prefix == "/data" and rel == "leaderboard.json" and resp.status == 404:  # noqa: PLR2004
+                headers = _build_headers("application/json; charset=utf-8", content_length=None)
+                resp = LocalResponse(status=204, headers=headers, body=b"")
+            return resp
 
     return _resolve_ui_or_spa(decoded, ui_root=ui_root, head_only=head_only)
 

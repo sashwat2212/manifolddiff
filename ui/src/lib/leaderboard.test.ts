@@ -87,6 +87,15 @@ describe('leaderboard schema & SPA 404-as-200 guards', () => {
     }
   });
 
+  it('treats 204 No Content as cleanly unavailable (no leaderboard dataset published)', async () => {
+    const noContent = vi.fn<typeof fetch>().mockResolvedValue(new Response(null, { status: 204 }));
+    const result = await fetchLeaderboardDataset(noContent);
+    expect(result).toEqual({
+      status: 'unavailable',
+      reason: 'No leaderboard dataset published',
+    });
+  });
+
   it('rejects HTTP errors, invalid JSON, schema failures, and network errors', async () => {
     const notFound = vi.fn<typeof fetch>().mockResolvedValue(
       new Response('Not found', { status: 404 }),

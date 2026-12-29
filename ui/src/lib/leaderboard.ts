@@ -59,6 +59,10 @@ export async function fetchLeaderboardDataset(
     return { status: 'unavailable', reason: `HTTP ${res.status}` };
   }
 
+  if (res.status === 204) {
+    return { status: 'unavailable', reason: 'No leaderboard dataset published' };
+  }
+
   // Guard against Cloudflare Workers Static Assets SPA 404-as-200 HTML fallback.
   const contentType = (res.headers.get('content-type') ?? '').toLowerCase();
   if (!contentType.includes('application/json')) {
