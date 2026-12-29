@@ -149,3 +149,46 @@ export interface LoadedStudyData {
   samplesParquetUrl?: string;
   localParquetFile?: File;
 }
+
+export const leaderboardEntrySchema = z.object({
+  study_id: z.string().min(1).nullable(),
+  variant: z.string().min(1),
+  family: z.enum(['quantization', 'lineage']),
+  bits: z.number().finite().positive(),
+  vram_gb: z.number().finite().min(0),
+  wikitext2_ppl: z.number().finite().nullable(),
+  ppl_delta: z.number().finite().nullable(),
+  gsm8k_acc: z.number().finite().nullable(),
+  gsm8k_delta: z.number().finite().nullable(),
+  humaneval_pass1: z.number().finite().nullable(),
+  humaneval_delta: z.number().finite().nullable(),
+  mean_cka: z.number().finite().min(0).max(1),
+  mean_msa_distance: z.number().finite().min(0).max(1),
+  peak_msa_distance: z.number().finite().min(0).max(1),
+  max_divergence_gap: z.number().finite().min(-1).max(1),
+  ad_backend: z.string().min(1),
+  degenerate_layers: z.number().int().min(0),
+  notes: z.string(),
+});
+
+export type LeaderboardEntry = z.infer<typeof leaderboardEntrySchema>;
+
+export const leaderboardCorrelationsSchema = z.object({
+  ppl_vs_gsm8k_pearson: z.number().finite().min(-1).max(1).nullable(),
+  ppl_vs_gsm8k_spearman: z.number().finite().min(-1).max(1).nullable(),
+  d_sr_vs_gsm8k_pearson: z.number().finite().min(-1).max(1).nullable(),
+  d_sr_vs_gsm8k_spearman: z.number().finite().min(-1).max(1).nullable(),
+});
+
+export type LeaderboardCorrelations = z.infer<typeof leaderboardCorrelationsSchema>;
+
+export const leaderboardDatasetSchema = z.object({
+  schema_version: z.string().min(1),
+  generated_at_utc: z.string().min(1),
+  anchor_model: z.string().min(1),
+  gpu: z.string().min(1),
+  correlations: leaderboardCorrelationsSchema,
+  entries: z.array(leaderboardEntrySchema),
+});
+
+export type LeaderboardDataset = z.infer<typeof leaderboardDatasetSchema>;

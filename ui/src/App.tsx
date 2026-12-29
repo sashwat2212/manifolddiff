@@ -1,15 +1,16 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Activity, AlertTriangle, ArrowRight, Check, Copy, Download } from 'lucide-react';
+import { Activity, AlertTriangle, ArrowRight, Camera, Check, Copy, Download } from 'lucide-react';
 import { DropReportZone } from './components/DropReportZone';
 import { HeaderBar } from './components/HeaderBar';
 import { LayerTelemetry } from './components/LayerTelemetry';
-import { ManifoldCanvas3D } from './components/ManifoldCanvas3D';
+import { ManifoldCanvas3D, type ManifoldCanvas3DHandle } from './components/ManifoldCanvas3D';
 import { SqlExplorerDrawer } from './components/SqlExplorerDrawer';
 import { StudyRail } from './components/StudyRail';
 import { SubmitManifestModal } from './components/SubmitManifestModal';
 import { Badge } from './components/ui/Badge';
 import { Button } from './components/ui/Button';
 import { parseMeshBin } from './lib/meshParser';
+import { downloadPngBlob, renderStudyShareCard } from './lib/shareCardCanvas';
 import { buildAtlasPermalink, downloadSvgElement, parseAtlasUrlState } from './lib/urlState';
 import {
   atlasManifestSchema,
@@ -58,12 +59,14 @@ export default function App() {
   const [dropZoneOpen, setDropZoneOpen] = useState<boolean>(false);
   const [submitModalOpen, setSubmitModalOpen] = useState<boolean>(false);
   const [copiedPermalink, setCopiedPermalink] = useState<boolean>(false);
+  const [exportingShareCard, setExportingShareCard] = useState<boolean>(false);
 
   const tier0CacheRef = useRef<Map<string, LoadedStudyData>>(new Map());
   const appliedInitialLayerRef = useRef<boolean>(false);
   const loadRequestIdRef = useRef<number>(0);
   const loadedSourceRef = useRef<LoadedStudyData['source'] | null>(null);
   const dualChartRef = useRef<SVGSVGElement | null>(null);
+  const canvas3DRef = useRef<ManifoldCanvas3DHandle | null>(null);
 
   // Sync theme attribute, meta theme-color, and localStorage
   useEffect(() => {
@@ -280,6 +283,20 @@ export default function App() {
     );
   };
 
+  const handleExportShareCard = async () => {
+    if (!loadedStudy || exportingShareCard) return;
+    setExportingShareCard(true);
+    try {
+      const snapshot = canvas3DRef.current?.capturePng() ?? null;
+      const blob = await renderStudyShareCard(loadedStudy.summary, snapshot);
+      downloadPngBlob(blob, `manifolddiff-${loadedStudy.summary.study_id}-share-card.png`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setExportingShareCard(false);
+    }
+  };
+
   const provenanceKind = loadedStudy
     ? classifyStudyProvenance(
         loadedStudy.summary.study_id,
@@ -342,7 +359,7 @@ export default function App() {
                       <Badge tone="accent">arXiv:2603.28764 Exact Reproduction</Badge>
                     )}
                     {provenanceKind === 'cuda-verified' && (
-                      <Badge tone="success">NVIDIA L4 CUDA Verified</Badge>
+                      <Badge tone="success">CUDA GPU Verified</Badge>
                     )}
                     {provenanceKind === 'local-proxy' && (
                       <Badge tone="warning">
@@ -390,6 +407,16 @@ export default function App() {
                   <Button variant="secondary" size="sm" onClick={handleExportSvg}>
                     <Download className="h-3.5 w-3.5" aria-hidden="true" />
                     <span>Export SVG</span>
+                  </Button>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    disabled={exportingShareCard}
+                    onClick={() => void handleExportShareCard()}
+                    title="Export 2400×1350 warm-paper editorial share card PNG"
+                  >
+                    <Camera className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>{exportingShareCard ? 'Exporting…' : 'Export Share Card'}</span>
                   </Button>
                 </div>
               </section>
@@ -468,6 +495,7 @@ export default function App() {
               <div className="grid grid-cols-1 gap-4 xl:grid-cols-12">
                 <div className="xl:col-span-7">
                   <ManifoldCanvas3D
+                    ref={canvas3DRef}
                     mesh={loadedStudy.mesh}
                     layers={loadedStudy.summary.layers}
                     selectedLayerIdx={selectedLayerIdx}
