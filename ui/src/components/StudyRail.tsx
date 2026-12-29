@@ -16,6 +16,17 @@ interface StudyRailProps {
 }
 
 const SHORT_NAMES: Record<string, string> = {
+  'qwen7b-bf16-vs-nf4': '7B BF16 vs NF4',
+  'qwen7b-bf16-vs-w8a8': '7B BF16 vs W8A8',
+  'qwen7b-bf16-vs-fp8': '7B BF16 vs FP8',
+  'qwen7b-bf16-vs-w4a16': '7B BF16 vs W4A16 (AWQ)',
+  'qwen7b-bf16-vs-gptq-int4': '7B BF16 vs GPTQ-4',
+  'qwen7b-bf16-vs-gguf-q4km': '7B BF16 vs GGUF Q4_K_M',
+  'qwen7b-bf16-vs-gguf-q2k': '7B BF16 vs GGUF Q2_K',
+  'qwen7b-math-vs-r1-distill': '7B Math vs R1-Distill',
+  'r1-distill-7b-bf16-vs-nf4': 'R1-Distill 7B vs NF4',
+  'qwen7b-instruct-vs-abliterated': '7B Instruct vs Abliterated',
+  'qwen7b-base-vs-instruct': '7B Base vs Instruct',
   'qwen3b-bf16-vs-nf4': 'BF16 vs NF4 (CKA Mirage)',
   'qwen3b-base-vs-instruct': 'Base vs Instruct',
   'qwen3b-lora-rank-sweep': 'Base vs LoRA r=16',

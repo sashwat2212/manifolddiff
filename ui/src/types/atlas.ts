@@ -6,6 +6,7 @@ export const MAX_LOCAL_REPORT_BYTES = 50 * 1024 * 1024; // 50 MiB client RAM saf
 export type ViewMode = 'msa' | 'cka';
 export type ColorPalette = 'viridis' | 'cividis';
 export type ThemeMode = 'dark' | 'light';
+export type AtlasTab = 'explorer' | 'leaderboard';
 
 export type StudyProvenanceKind = 'paper-repro' | 'cuda-verified' | 'local-proxy' | 'local-report';
 
@@ -150,17 +151,19 @@ export interface LoadedStudyData {
   localParquetFile?: File;
 }
 
+const SAFE_STUDY_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+
 export const leaderboardEntrySchema = z.object({
-  study_id: z.string().min(1).nullable(),
+  study_id: z.string().regex(SAFE_STUDY_ID_RE).nullable(),
   variant: z.string().min(1),
   family: z.enum(['quantization', 'lineage']),
   bits: z.number().finite().positive(),
   vram_gb: z.number().finite().min(0),
-  wikitext2_ppl: z.number().finite().nullable(),
+  wikitext2_ppl: z.number().finite().positive().nullable(),
   ppl_delta: z.number().finite().nullable(),
-  gsm8k_acc: z.number().finite().nullable(),
+  gsm8k_acc: z.number().finite().min(0).max(100).nullable(),
   gsm8k_delta: z.number().finite().nullable(),
-  humaneval_pass1: z.number().finite().nullable(),
+  humaneval_pass1: z.number().finite().min(0).max(100).nullable(),
   humaneval_delta: z.number().finite().nullable(),
   mean_cka: z.number().finite().min(0).max(1),
   mean_msa_distance: z.number().finite().min(0).max(1),

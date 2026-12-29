@@ -1,9 +1,10 @@
-import type { ViewMode } from '../types/atlas';
+import type { AtlasTab, ViewMode } from '../types/atlas';
 
 export interface UrlAtlasState {
   studyId?: string;
   layerIdx?: number;
   view?: ViewMode;
+  tab?: AtlasTab;
 }
 
 export function parseAtlasUrlState(search: string, pathname = '/'): UrlAtlasState {
@@ -31,19 +32,27 @@ export function parseAtlasUrlState(search: string, pathname = '/'): UrlAtlasStat
     state.view = rawView;
   }
 
+  const rawTab = params.get('tab');
+  if (rawTab === 'explorer' || rawTab === 'leaderboard') {
+    state.tab = rawTab;
+  }
+
   return state;
 }
 
 export function buildAtlasPermalink(
   origin: string,
   pathname: string,
-  state: { studyId: string; layerIdx: number; view: ViewMode },
+  state: { studyId: string; layerIdx: number; view: ViewMode; tab?: AtlasTab },
 ): string {
   const basePath = pathname.startsWith('/atlas/') ? '/' : pathname || '/';
   const url = new URL(basePath, origin);
   url.searchParams.set('study', state.studyId);
   url.searchParams.set('layer', String(state.layerIdx));
   url.searchParams.set('view', state.view);
+  if (state.tab === 'leaderboard') {
+    url.searchParams.set('tab', 'leaderboard');
+  }
   return url.toString();
 }
 
