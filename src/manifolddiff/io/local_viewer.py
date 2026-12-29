@@ -114,9 +114,9 @@ def _contains_unsafe_path(decoded: str, double_decoded: str) -> bool:
         return True
     if any(ch in decoded or ch in double_decoded for ch in ("\x00", "\\", "\r", "\n")):
         return True
-    if any(part == ".." for part in decoded.split("/")):
+    if any(part in (".", "..") for part in decoded.split("/")):
         return True
-    return any(part == ".." for part in double_decoded.split("/"))
+    return any(part in (".", "..") for part in double_decoded.split("/"))
 
 
 def _safe_resolve_child(root: Path, rel_posix: str) -> tuple[Path | None, bool]:
@@ -166,9 +166,9 @@ def _resolve_ui_or_spa(decoded: str, *, ui_root: Path, head_only: bool) -> Local
         return _error_response(403, "Forbidden", head_only=head_only)
     if target is not None:
         return _file_response(target, head_only=head_only)
-    if PurePosixPath(rel_ui).suffix:
-        return _error_response(404, "Not Found", head_only=head_only)
-    return _serve_jailed_static(ui_root, "index.html", head_only=head_only)
+    if (decoded == "/atlas" or decoded.startswith("/atlas/")) and not PurePosixPath(rel_ui).suffix:
+        return _serve_jailed_static(ui_root, "index.html", head_only=head_only)
+    return _error_response(404, "Not Found", head_only=head_only)
 
 
 def resolve_local_request(

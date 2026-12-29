@@ -51,6 +51,7 @@ def _make_fake_ui_root(base: Path) -> Path:
     (assets_dir / "index-abc123.css").write_text("body { margin: 0; }\n", encoding="utf-8")
     # Present only in unstripped dev dist/ — must never be served directly.
     (ui_root / "_headers").write_text("/*\n  X-Frame-Options: DENY\n", encoding="utf-8")
+    (ui_root / "og-card.png").write_bytes(b"\x89PNG\r\n\x1a\n")
     return ui_root
 
 
@@ -101,9 +102,9 @@ def test_resolve_local_request_prebuilt_atlas_and_security_headers(tmp_path: Pat
         assert head.body == b""
         assert int(_headers_dict(head.headers)["content-length"]) == len(root.body)
 
-        # SPA deep link and query string
+        # SPA deep link and query string (only / and /atlas/* allowed)
         spa = resolve_local_request(
-            "GET", "/leaderboard?study=rich-vs-lazy", ui_root=ui_root, data_root=data_root
+            "GET", "/atlas/qwen?study=rich-vs-lazy", ui_root=ui_root, data_root=data_root
         )
         assert spa.status == 200
         assert b"<div id='root'></div>" in spa.body
@@ -214,7 +215,7 @@ def test_resolve_local_request_blocks_traversal_and_missing_assets(tmp_path: Pat
     build_atlas_bundle([raw_dir], atlas_dir)
 
     with prepare_atlas_data_root(atlas_dir) as data_root:
-        # Path traversal & smuggling guards -> 403/404, never 200
+        # Path traversal, dot-segment & smuggling guards -> 403/404, never 200
         for bad_path in (
             "/data/%2e%2e/%2e%2e/etc/passwd",
             "/data/..%2f..%2fetc/passwd",
@@ -223,19 +224,31 @@ def test_resolve_local_request_blocks_traversal_and_missing_assets(tmp_path: Pat
             "/data/manifest.json%00.png",
             "/assets/%2e%2e/index.html",
             "/%2e%2e/secret.txt",
+            "/./_headers",
+            "/%2e/_headers",
+            "/%252e/_headers",
+            "/./og-card.png",
+            "/./data/missing",
+            "/./assets/missing",
         ):
             blocked = resolve_local_request("GET", bad_path, ui_root=ui_root, data_root=data_root)
             assert blocked.status in (403, 404), f"{bad_path} returned {blocked.status}"
             assert b"root:" not in blocked.body
+            assert b"X-Frame-Options" not in blocked.body
 
-        # Missing /data/* and asset paths -> 404 (never SPA HTML fallback)
+        # Missing /data/*, assets, and unknown routes -> 404 (never SPA HTML fallback)
         for missing_path in (
             "/data/missing.parquet",
             "/data/",
             "/data",
             "/assets/missing.js",
+            "/atlas/missing.json",
             "/missing.json",
             "/_headers",
+            "/og-card.png",
+            "/nonexistent",
+            "/foo/bar",
+            "/admin",
         ):
             missing = resolve_local_request(
                 "GET", missing_path, ui_root=ui_root, data_root=data_root
