@@ -437,15 +437,57 @@ def _resolve_layer_target(named_inner: dict[str, nn.Module], layer_name: str) ->
     raise KeyError(msg)
 
 
+_FINAL_NORM_PATHS: Final[tuple[tuple[str, ...], ...]] = (
+    ("model", "norm"),
+    ("model", "decoder", "final_layer_norm"),
+    ("transformer", "ln_f"),
+    ("transformer", "norm_f"),
+    ("gpt_neox", "final_layer_norm"),
+    ("norm",),
+    ("ln_f",),
+    ("final_norm",),
+    ("final_layer_norm",),
+)
+
+
+def _get_nested_module(root: object, path: tuple[str, ...]) -> nn.Module | None:
+    current: object = root
+    for attr in path:
+        current = getattr(current, attr, None)
+        if current is None:
+            return None
+    return current if isinstance(current, nn.Module) else None
+
+
+def _resolve_final_norm(model: nn.Module) -> nn.Module | None:
+    """Resolve the model's final RMSNorm/LayerNorm module for Logit-Lens pullback projection."""
+    candidates: list[object] = [model]
+    base_model = getattr(model, "base_model", None)
+    if base_model is not None:
+        candidates.append(base_model)
+        inner = getattr(base_model, "model", None)
+        if inner is not None:
+            candidates.append(inner)
+
+    for candidate in candidates:
+        for path in _FINAL_NORM_PATHS:
+            norm = _get_nested_module(candidate, path)
+            if norm is not None:
+                return norm
+    return None
+
+
 class _HFContinuousAdapter(nn.Module):
     """Non-mutating continuous-input adapter bridging HF models into ``diff_modules``.
 
-    For causal LMs, block layers (e.g. ``model.layers.*``) expose raw residual-stream hidden
-    states prior to any final RMSNorm/LayerNorm; pass ``model.norm`` in ``layer_names`` to
-    evaluate post-norm representations directly.
+    When ``apply_final_norm=True`` (the default in statistical / Logit-Lens mode), intermediate
+    block hidden states (e.g. ``model.layers.*``) are projected through the resolved final
+    RMSNorm/LayerNorm before tapping so unnormalized residual scales do not saturate the softmax.
+    A re-entrancy guard prevents invoking the norm from overwriting its own tap hook when the
+    final norm module is also listed in ``layer_names`` (and avoids double-normalizing it).
     """
 
-    def __init__(
+    def __init__(  # noqa: PLR0913
         self,
         model: nn.Module,
         *,
@@ -453,6 +495,8 @@ class _HFContinuousAdapter(nn.Module):
         modality: Modality,
         reduce_last_token: bool,
         prefix_embeds: torch.Tensor | None = None,
+        apply_final_norm: bool = False,
+        final_norm: nn.Module | None = None,
     ) -> None:
         super().__init__()
         # Store wrapped model in a plain list so PyTorch does not duplicate its submodules
@@ -461,6 +505,13 @@ class _HFContinuousAdapter(nn.Module):
         self._modality: Modality = modality
         self._reduce_last_token = reduce_last_token
         self._prefix_embeds = prefix_embeds
+        self._apply_final_norm = apply_final_norm
+        self._final_norm: nn.Module | None = (
+            final_norm
+            if final_norm is not None
+            else (_resolve_final_norm(model) if apply_final_norm else None)
+        )
+        self._in_logit_lens_norm = False
         self._accepts_inputs_embeds, self._accepts_pixel_values, self._accepts_use_cache = (
             _forward_signature_flags(model)
         )
@@ -541,10 +592,22 @@ class _HFContinuousAdapter(nn.Module):
             target_name: str,
             tap_mod: _TapModule,
         ) -> Callable[[nn.Module, tuple[object, ...], object], None]:
-            def _hook(_mod: nn.Module, _inp: tuple[object, ...], output: object) -> None:
+            def _hook(mod: nn.Module, _inp: tuple[object, ...], output: object) -> None:
+                if self._in_logit_lens_norm:
+                    return
                 tensor = _extract_tensor_output(output, target_name)
                 if self._reduce_last_token and tensor.ndim == 3:  # noqa: PLR2004
                     tensor = tensor[:, -1, :]
+                if (
+                    self._apply_final_norm
+                    and self._final_norm is not None
+                    and mod is not self._final_norm
+                ):
+                    self._in_logit_lens_norm = True
+                    try:
+                        tensor = self._final_norm(tensor)
+                    finally:
+                        self._in_logit_lens_norm = False
                 tapped = tap_mod(tensor)
                 last_captured.append(tapped)
 
@@ -804,6 +867,7 @@ def diff_hf_models(  # noqa: PLR0913
     study_id: str | None = None,
     title: str | None = None,
     description: str = "",
+    apply_final_norm: bool = True,
     model_loader: Callable[..., nn.Module] | None = None,
 ) -> DiffReport:
     """Load two Hugging Face models and compute a Schema v1.0 intrinsic geometry DiffReport."""
@@ -861,12 +925,17 @@ def diff_hf_models(  # noqa: PLR0913
 
     canonical_layers, map_a, map_b = _align_layers(model_a, model_b, layer_names, max_layers)
     reduce_last = resolved_engine == "statistical"
+    use_final_norm = apply_final_norm and resolved_engine == "statistical"
+    final_norm_a = _resolve_final_norm(model_a) if use_final_norm else None
+    final_norm_b = _resolve_final_norm(model_b) if use_final_norm else None
     adapter_a = _HFContinuousAdapter(
         model_a,
         layer_map=map_a,
         modality=modality,
         reduce_last_token=reduce_last,
         prefix_embeds=prefix_embeds,
+        apply_final_norm=use_final_norm,
+        final_norm=final_norm_a,
     )
     adapter_b = _HFContinuousAdapter(
         model_b,
@@ -874,6 +943,8 @@ def diff_hf_models(  # noqa: PLR0913
         modality=modality,
         reduce_last_token=reduce_last,
         prefix_embeds=prefix_embeds,
+        apply_final_norm=use_final_norm,
+        final_norm=final_norm_b,
     )
 
     is_quant_a = spec_a.quantize_nf4 or _has_quantized_modules(model_a)

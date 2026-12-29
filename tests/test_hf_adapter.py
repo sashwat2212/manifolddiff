@@ -14,6 +14,7 @@ from typer.testing import CliRunner
 from manifolddiff import HFModelSpec, diff_hf_models
 from manifolddiff.cli import app
 from manifolddiff.hf_adapter import (
+    _HFContinuousAdapter,  # pyright: ignore[reportPrivateUsage]
     discover_layers,
     extract_lm_head_bias,
     extract_lm_head_weight,
@@ -634,3 +635,120 @@ def test_hf_adapter_extracts_lm_head_bias_and_resolves_peft_layers() -> None:
         model_loader=_loader,
     )
     assert [layer.layer_name for layer in rep_auto.layers] == ["model.layers.0", "model.layers.2"]
+
+
+def test_statistical_mode_applies_final_norm_and_blocks_reentrant_hook() -> None:
+    class _ScaledBlock(nn.Module):
+        def __init__(self, d_model: int, seed: int) -> None:
+            super().__init__()
+            gen = torch.Generator().manual_seed(seed)
+            self.proj = nn.Linear(d_model, d_model, bias=False)
+            with torch.no_grad():
+                self.proj.weight.normal_(0.0, 0.25, generator=gen)
+
+        def forward(self, h: torch.Tensor) -> tuple[torch.Tensor, None]:
+            return (100.0 * (h + 0.3 * torch.tanh(self.proj(h))), None)
+
+    class _NormedBackbone(nn.Module):
+        def __init__(self, d_model: int, seed: int) -> None:
+            super().__init__()
+            gen = torch.Generator().manual_seed(seed + 100)
+            self.layers = nn.ModuleList([_ScaledBlock(d_model, seed)])
+            self.post_shift = nn.Parameter(
+                torch.randn(1, 1, d_model, generator=gen) * 50.0, requires_grad=False
+            )
+            self.norm = nn.RMSNorm(d_model)
+
+        def forward(self, inputs_embeds: torch.Tensor) -> torch.Tensor:
+            h, _ = self.layers[0](inputs_embeds)
+            return self.norm(h + self.post_shift)
+
+    class _NormedCausalLM(nn.Module):
+        def __init__(self, d_model: int = 16, vocab_size: int = 64, seed: int = 7) -> None:
+            super().__init__()
+            gen = torch.Generator().manual_seed(seed + 500)
+            self.config = SimpleNamespace(
+                hidden_size=d_model,
+                vocab_size=vocab_size,
+                architectures=["Qwen2ForCausalLM"],
+            )
+            self.model = _NormedBackbone(d_model, seed)
+            self.lm_head = nn.Linear(d_model, vocab_size, bias=False)
+            with torch.no_grad():
+                self.lm_head.weight.normal_(0.0, 0.5, generator=gen)
+
+        def get_output_embeddings(self) -> nn.Module:
+            return self.lm_head
+
+        def forward(
+            self,
+            inputs_embeds: torch.Tensor | None = None,
+            *,
+            use_cache: bool = False,
+        ) -> SimpleNamespace:
+            _ = use_cache
+            assert inputs_embeds is not None
+            hidden = self.model(inputs_embeds)
+            return SimpleNamespace(logits=self.lm_head(hidden), last_hidden_state=hidden)
+
+    lm_a = _NormedCausalLM(seed=7)
+    lm_b = _NormedCausalLM(seed=19)
+
+    def _loader(spec: HFModelSpec) -> nn.Module:
+        return lm_a if spec.repo_or_path == "Qwen/NormA" else lm_b
+
+    # 1. Verify diff_hf_models applies final RMSNorm by default so saturated 100*h stays
+    # well-conditioned (non-degenerate, cond_a < 1e4) while model.norm is not double-normed.
+    report = diff_hf_models(
+        HFModelSpec(repo_or_path="Qwen/NormA", dtype="float32"),
+        HFModelSpec(repo_or_path="Qwen/NormB", dtype="float32"),
+        engine="statistical",
+        layer_names=["model.layers.0", "model.norm"],
+        probes=4,
+        samples=4,
+        seq_len=4,
+        seed=42,
+        apply_final_norm=True,
+        model_loader=_loader,
+    )
+    by_name = {layer.layer_name: layer for layer in report.layers}
+    assert by_name["model.layers.0"].degenerate_flag is False
+    assert by_name["model.layers.0"].cond_a < 1e4
+    assert by_name["model.norm"].degenerate_flag is False
+    assert by_name["model.norm"].cond_a < 1e4
+
+    # 2. Verify adapter hook re-entrancy guard: model.layers.0 applying model.norm must NOT
+    # invoke or overwrite model.norm's tap module.
+    adapter = _HFContinuousAdapter(
+        lm_a,
+        layer_map=[("model.layers.0", "model.layers.0"), ("model.norm", "model.norm")],
+        modality="causal-lm",
+        reduce_last_token=True,
+        apply_final_norm=True,
+        final_norm=lm_a.model.norm,
+    )
+    norm_tap = adapter.get_submodule("model.norm")
+    layer0_tap = adapter.get_submodule("model.layers.0")
+    norm_calls: list[torch.Tensor] = []
+    layer0_calls: list[torch.Tensor] = []
+    h_norm = norm_tap.register_forward_hook(
+        lambda _m, _inp, out: norm_calls.append(cast("torch.Tensor", out).detach().clone())
+    )
+    h_l0 = layer0_tap.register_forward_hook(
+        lambda _m, _inp, out: layer0_calls.append(cast("torch.Tensor", out).detach().clone())
+    )
+    try:
+        x = torch.randn(2, 16, generator=torch.Generator().manual_seed(99))
+        with torch.no_grad():
+            _ = adapter(x)
+            raw_l0, _ = lm_a.model.layers[0](x.unsqueeze(1))
+            expected_l0 = lm_a.model.norm(raw_l0[:, -1, :])
+            expected_norm = lm_a.model.norm(raw_l0[:, -1, :] + lm_a.model.post_shift[:, -1, :])
+    finally:
+        h_norm.remove()
+        h_l0.remove()
+
+    assert len(layer0_calls) == 1
+    assert torch.allclose(layer0_calls[0], expected_l0, atol=1e-5)
+    assert len(norm_calls) == 1
+    assert torch.allclose(norm_calls[0], expected_norm, atol=1e-5)

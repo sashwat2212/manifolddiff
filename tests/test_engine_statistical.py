@@ -19,6 +19,8 @@ from manifolddiff.engines.dispatcher import (
     select_ad_backend,
 )
 from manifolddiff.engines.statistical import compute_statistical_pullback
+from manifolddiff.kernels.fisher_rao_triton import fisher_rao_pullback
+from manifolddiff.metrics.spd import compare_spd_metrics
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -299,3 +301,69 @@ def test_api_continuous_force_ad_local_vjp_and_fd_warning_logging(
         rep_fd = diff_modules(osc_a, osc_b, osc_x, layer_names=[""], config=cfg_fd)
     assert rep_fd.provenance.ad_backend == "central_fd"
     assert any("Central-FD convergence audit" in rec.message for rec in caplog.records)
+
+
+def test_central_fd_detects_internal_bf16_downcast_at_d3584() -> None:
+    d_model = 3584
+    d_ff = 512
+    vocab_size = 1024
+    probes = 8
+    gen = torch.Generator().manual_seed(314)
+
+    class _RMSNormSwiGLU(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.norm = nn.RMSNorm(d_model)
+            self.gate = nn.Linear(d_model, d_ff, bias=False)
+            self.up = nn.Linear(d_model, d_ff, bias=False)
+            self.down = nn.Linear(d_ff, d_model, bias=False)
+            with torch.no_grad():
+                self.gate.weight.normal_(0.0, d_model**-0.5, generator=gen)
+                self.up.weight.normal_(0.0, d_model**-0.5, generator=gen)
+                self.down.weight.normal_(0.0, d_ff**-0.5, generator=gen)
+
+        def forward(self, t: torch.Tensor) -> torch.Tensor:
+            h = self.norm(t)
+            return self.down(torch.nn.functional.silu(self.gate(h)) * self.up(h))
+
+    block_f32 = _RMSNormSwiGLU().eval()
+    block_bf16 = _RMSNormSwiGLU().eval()
+    block_bf16.load_state_dict(block_f32.state_dict())
+    block_bf16 = block_bf16.to(torch.bfloat16)
+
+    x_f32 = torch.randn(1, d_model, generator=gen, dtype=torch.float32)
+    basis = build_tangent_basis(x_f32, probes=probes, method="qr", seed=314)
+    lm_head = torch.randn(vocab_size, d_model, generator=gen, dtype=torch.float32) * 0.05
+
+    recorded_steps: list[float] = []
+
+    def _downcast_bf16_fn(inp: torch.Tensor) -> torch.Tensor:
+        diff = (inp - x_f32).to(torch.float64)
+        step_norm = float(torch.sqrt(torch.sum(diff * diff)).item())
+        recorded_steps.append(step_norm)
+        return block_bf16(inp.to(torch.bfloat16))
+
+    with torch.inference_mode():
+        hidden_ref = block_f32(x_f32)
+    jvp_res = ExactDualJVPBackend().compute(block_f32, x_f32, basis)
+    fd_res = CentralFDBackend(audit_convergence=True).compute(_downcast_bf16_fn, x_f32, basis)
+
+    rms = float((x_f32.to(torch.float64).pow(2).mean()).sqrt().item())
+    eps_bf16 = float(torch.finfo(torch.bfloat16).eps)
+    expected_step = 8.0 * eps_bf16 * (d_model**0.5) * max(rms, 1e-6)
+    nonzero_steps = [s for s in recorded_steps if s > 0.0]
+    assert nonzero_steps, "Expected non-zero finite-difference perturbations"
+    min_step = min(nonzero_steps)
+    max_step = max(nonzero_steps)
+    assert min_step == pytest.approx(expected_step, rel=1e-3)
+    assert max_step == pytest.approx(2.0 * expected_step, rel=1e-3)
+
+    g_ref = fisher_rao_pullback(hidden_ref, jvp_res.tangents, lm_head, backend="torch").squeeze(0)
+    g_fd = fisher_rao_pullback(
+        hidden_ref,
+        fd_res.tangents.to(torch.float32),
+        lm_head,
+        backend="torch",
+    ).squeeze(0)
+    spd = compare_spd_metrics(g_ref, g_fd, eps=1e-5, include_baselines=False)
+    assert spd.msa_distance < 0.05

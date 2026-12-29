@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal, cast
+from typing import TYPE_CHECKING, Final, Literal, cast
 
 import torch
 from torch.autograd import forward_ad
@@ -19,6 +19,25 @@ _MIN_RMS_FLOOR = 1e-6
 _FD_WARNING_THRESHOLD = 0.05
 _FD_REL_STEP = 1e-3
 _NORM_EPS = 1e-12
+_FD_ULP_MULTIPLIER: Final[float] = 8.0
+_LOW_PRECISION_DTYPES: Final[frozenset[torch.dtype]] = frozenset({torch.float16, torch.bfloat16})
+
+
+def _ulp_fd_step(basis_dim: int, rms: float, dtype: torch.dtype) -> float:
+    eps_dtype = float(torch.finfo(dtype).eps)
+    return _FD_ULP_MULTIPLIER * eps_dtype * math.sqrt(float(basis_dim)) * max(rms, _MIN_RMS_FLOOR)
+
+
+def _coarser_low_precision_dtype(
+    input_dtype: torch.dtype,
+    out_dtype: torch.dtype | None,
+) -> torch.dtype:
+    if out_dtype in _LOW_PRECISION_DTYPES and (
+        float(torch.finfo(out_dtype).eps) > float(torch.finfo(input_dtype).eps)
+    ):
+        return out_dtype
+    return input_dtype
+
 
 _make_dual = cast(
     "Callable[[torch.Tensor, torch.Tensor], torch.Tensor]",
@@ -295,26 +314,33 @@ class CentralFDBackend:
         *,
         batched: bool,
         broadcast_last_dim: bool,
+        out_dtype: torch.dtype | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, float, torch.Tensor]:
         """Evaluate FD perturbations in float32 where supported, else ULP-safe fallback."""
         base_step = self._rel_step * max(rms, _MIN_RMS_FLOOR)
-        if x.dtype in {torch.float16, torch.bfloat16}:
-            eps_dtype = float(torch.finfo(x.dtype).eps)
-            ulp_step = 2.0 * eps_dtype * math.sqrt(float(basis.shape[0])) * max(rms, _MIN_RMS_FLOOR)
-            safe_step = max(base_step, ulp_step)
+        d_basis = int(basis.shape[0])
+        if x.dtype in _LOW_PRECISION_DTYPES:
             x_f32 = x.detach().to(torch.float32)
             basis_f32 = basis.detach().to(device=x.device, dtype=torch.float32)
             try:
+                resolved_out_dtype = fn(x_f32).dtype if out_dtype is None else out_dtype
+                step = (
+                    max(base_step, _ulp_fd_step(d_basis, rms, resolved_out_dtype))
+                    if resolved_out_dtype in _LOW_PRECISION_DTYPES
+                    else base_step
+                )
                 tangents_h = self._eval_step(
                     fn,
                     x_f32,
                     basis_f32,
-                    base_step,
+                    step,
                     batched=batched,
                     broadcast_last_dim=broadcast_last_dim,
                 )
             except RuntimeError:
                 basis_native = basis.detach().to(device=x.device, dtype=x.dtype)
+                eff_dtype = _coarser_low_precision_dtype(x.dtype, out_dtype)
+                safe_step = max(base_step, _ulp_fd_step(d_basis, rms, eff_dtype))
                 tangents_h = self._eval_step(
                     fn,
                     x,
@@ -325,31 +351,38 @@ class CentralFDBackend:
                 )
                 return x, basis_native, safe_step, tangents_h
 
-            # If fn internally downcast float32 inputs to bfloat16/float16 (e.g. Linear4bit),
-            # base_step can underflow ULP to exact zero; retry with ULP-safe step if non-zero.
-            if float(tangents_h.abs().max().item()) == 0.0 and safe_step > base_step:
+            # If fn internally downcast float32 inputs to bfloat16/float16 and cast back
+            # to float32, step can underflow ULP to exact zero; retry with ULP-safe step.
+            fallback_step = max(base_step, _ulp_fd_step(d_basis, rms, x.dtype))
+            if float(tangents_h.abs().max().item()) == 0.0 and fallback_step > step:
                 tangents_safe = self._eval_step(
                     fn,
                     x_f32,
                     basis_f32,
-                    safe_step,
+                    fallback_step,
                     batched=batched,
                     broadcast_last_dim=broadcast_last_dim,
                 )
                 if float(tangents_safe.abs().max().item()) > 0.0:
-                    return x_f32, basis_f32, safe_step, tangents_safe
-            return x_f32, basis_f32, base_step, tangents_h
+                    return x_f32, basis_f32, fallback_step, tangents_safe
+            return x_f32, basis_f32, step, tangents_h
 
         basis_local = basis.detach().to(device=x.device, dtype=x.dtype)
+        resolved_out_dtype = fn(x).dtype if out_dtype is None else out_dtype
+        step = (
+            max(base_step, _ulp_fd_step(d_basis, rms, resolved_out_dtype))
+            if resolved_out_dtype in _LOW_PRECISION_DTYPES
+            else base_step
+        )
         tangents_h = self._eval_step(
             fn,
             x,
             basis_local,
-            base_step,
+            step,
             batched=batched,
             broadcast_last_dim=broadcast_last_dim,
         )
-        return x, basis_local, base_step, tangents_h
+        return x, basis_local, step, tangents_h
 
     def compute(
         self,
@@ -357,12 +390,17 @@ class CentralFDBackend:
         x: torch.Tensor,
         basis: torch.Tensor,
     ) -> TangentResult:
-        """Compute central finite-difference tangents with optional ``h`` vs. ``h/2`` audit."""
+        """Compute central finite-difference tangents with optional convergence audit.
+
+        Audits ``h`` vs. ``h/2`` normally, or ``h`` vs. ``2h`` when ``h`` was raised to the
+        low-precision ULP floor so the audit step does not fall back into rounding noise.
+        """
         batched, broadcast_last_dim = _validate_x_and_basis(x, basis)
 
         with torch.inference_mode():
             x_f64 = x.detach().to(torch.float64)
             rms = math.sqrt(float(torch.mean(x_f64 * x_f64).item()))
+            base_step = self._rel_step * max(rms, _MIN_RMS_FLOOR)
             x_eval, basis_eval, step, tangents_h = self._compute_fd_step(
                 fn,
                 x,
@@ -380,16 +418,21 @@ class CentralFDBackend:
                     fd_warning=False,
                 )
 
-            tangents_half = self._eval_step(
+            audit_step = step * 2.0 if step > base_step else step * 0.5
+            tangents_audit = self._eval_step(
                 fn,
                 x_eval,
                 basis_eval,
-                step * 0.5,
+                audit_step,
                 batched=batched,
                 broadcast_last_dim=broadcast_last_dim,
             )
-            diff_f64 = (tangents_h - tangents_half).to(torch.float64)
-            ref_f64 = tangents_half.to(torch.float64)
+            diff_f64 = (tangents_h - tangents_audit).to(torch.float64)
+            ref_f64 = (
+                tangents_audit.to(torch.float64)
+                if audit_step < step
+                else tangents_h.to(torch.float64)
+            )
             diff_norm = math.sqrt(float(torch.sum(diff_f64 * diff_f64).item()))
             ref_norm = math.sqrt(float(torch.sum(ref_f64 * ref_f64).item()))
             rel_err = 0.0 if diff_norm == 0.0 else diff_norm / max(ref_norm, _NORM_EPS)
