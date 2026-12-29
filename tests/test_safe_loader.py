@@ -207,3 +207,14 @@ def test_safe_load_state_dict_rejects_gguf_even_with_override(tmp_path: Path) ->
     permissive = SafeLoadPolicy(use_safetensors=False, allow_unsafe_pickle=True)
     with pytest.raises(UnsafeCheckpointError, match="GGUF"):
         safe_load_state_dict(gguf_path, policy=permissive)
+
+
+def test_safe_load_state_dict_rejects_same_dir_gguf_symlink_alias(tmp_path: Path) -> None:
+    real_gguf = tmp_path / "real.gguf"
+    real_gguf.write_bytes(b"GGUFplaceholder")
+    alias = tmp_path / "alias.bin"
+    alias.symlink_to(real_gguf)
+
+    permissive = SafeLoadPolicy(use_safetensors=False, allow_unsafe_pickle=True)
+    with pytest.raises(UnsafeCheckpointError, match="GGUF"):
+        safe_load_state_dict(alias, policy=permissive)

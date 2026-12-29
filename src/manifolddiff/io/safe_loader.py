@@ -103,6 +103,14 @@ def validate_checkpoint_path(path: Path, policy: SafeLoadPolicy) -> None:
         _validate_symlink_target(path, policy)
 
     suffix = path.suffix.lower()
+    resolved_suffix = path.resolve(strict=False).suffix.lower()
+
+    if suffix in GGUF_SUFFIXES or resolved_suffix in GGUF_SUFFIXES:
+        msg = (
+            f"Refusing GGUF checkpoint {path.name!r} via safe checkpoint loader; "
+            "use HFModelSpec(gguf_file=...) with transformers/gguf instead."
+        )
+        raise UnsafeCheckpointError(msg)
 
     if policy.trust_remote_code:
         warnings.warn(
@@ -183,7 +191,8 @@ def safe_load_state_dict(
     active_policy = policy if policy is not None else SafeLoadPolicy()
     validate_checkpoint_path(path, active_policy)
 
-    if path.suffix.lower() in GGUF_SUFFIXES:
+    resolved_suffix = path.resolve(strict=False).suffix.lower()
+    if path.suffix.lower() in GGUF_SUFFIXES or resolved_suffix in GGUF_SUFFIXES:
         msg = (
             f"Refusing to deserialize GGUF checkpoint {path.name!r} via safe_load_state_dict; "
             "use HFModelSpec(gguf_file=...) with transformers/gguf instead."

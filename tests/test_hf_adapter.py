@@ -1271,6 +1271,11 @@ def test_format_model_id_gguf_disambiguation_and_spec_fields() -> None:
         gguf_file="Q2_K/Qwen2.5-7B-Instruct-Q2_K.gguf",
         quantize_mode="auto-prequant",
     )
+    spec_q8 = HFModelSpec(
+        repo_or_path="bartowski/Qwen2.5-7B-Instruct-GGUF",
+        gguf_file="Q8_0/Qwen2.5-7B-Instruct-Q8_0.gguf",
+        quantize_mode="auto-prequant",
+    )
     assert spec_q4.dtype == "auto"
     assert spec_q4.device_map == "cpu"
     assert spec_q4.quantize_mode == "none"
@@ -1284,7 +1289,7 @@ def test_format_model_id_gguf_disambiguation_and_spec_fields() -> None:
     def _pick_lm(_s: HFModelSpec) -> nn.Module:
         return lm
 
-    # Same repo with distinct gguf_file produces distinct study_id in diff_hf_models
+    # Same repo with distinct gguf_file produces distinct study_id even when >120 chars
     lm = _FakeCausalLM(d_model=8, vocab_size=32, num_layers=2, seed=1)
     rep = diff_hf_models(
         spec_q4,
@@ -1295,9 +1300,21 @@ def test_format_model_id_gguf_disambiguation_and_spec_fields() -> None:
         seq_len=2,
         model_loader=_pick_lm,
     )
+    rep_q8 = diff_hf_models(
+        spec_q4,
+        spec_q8,
+        engine="statistical",
+        probes=2,
+        samples=2,
+        seq_len=2,
+        model_loader=_pick_lm,
+    )
     assert rep.provenance.model_a_id == id_q4
     assert rep.provenance.model_b_id == id_q2
     assert rep.provenance.ad_backend == "exact_dual_jvp"
+    assert len(rep.study_id) <= 120
+    assert len(rep_q8.study_id) <= 120
+    assert rep.study_id != rep_q8.study_id
 
 
 def test_load_hf_model_gguf_omits_safetensors_and_forces_bf16_on_auto(
@@ -1675,3 +1692,79 @@ def test_local_gguf_symlink_escape_rejected(tmp_path: Path) -> None:
     spec = HFModelSpec(repo_or_path=str(model_dir), gguf_file="escape.gguf")
     with pytest.raises(UnsafeCheckpointError, match="escaping directory"):
         load_hf_model(spec)
+
+
+def test_load_hf_model_preserves_dequant_metadata_across_peft_wrap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    real_import = importlib.import_module
+    base_lm = _FakeCausalLM(d_model=8, vocab_size=16, num_layers=2, seed=3)
+
+    class _FakePeftWrap(nn.Module):
+        def __init__(self, inner: nn.Module) -> None:
+            super().__init__()
+            self.base_model = nn.Module()
+            self.base_model.model = inner
+
+        def get_base_model(self) -> nn.Module:
+            return cast("nn.Module", self.base_model.model)
+
+    class _FakeCTConfig:
+        def __init__(self, **kwargs: object) -> None:
+            self.kwargs = kwargs
+
+    class _FakeAutoConfig:
+        @staticmethod
+        def from_pretrained(_repo: str, **_kwargs: object) -> SimpleNamespace:
+            return SimpleNamespace(
+                architectures=["Qwen2ForCausalLM"],
+                vocab_size=16,
+                quantization_config={
+                    "quant_method": "compressed-tensors",
+                    "format": "pack-quantized",
+                    "config_groups": {
+                        "group_0": {
+                            "weights": {"type": "int", "num_bits": 4},
+                            "input_activations": None,
+                        }
+                    },
+                },
+            )
+
+    class _FakeAutoModelForCausalLM:
+        @staticmethod
+        def from_pretrained(_repo: str, **_kwargs: object) -> nn.Module:
+            return base_lm
+
+    class _FakePeftModel:
+        @staticmethod
+        def from_pretrained(inner: nn.Module, _adapter: str, **_kwargs: object) -> nn.Module:
+            return _FakePeftWrap(inner)
+
+    fake_registry: dict[str, object] = {
+        "transformers": SimpleNamespace(
+            AutoConfig=_FakeAutoConfig,
+            AutoModelForCausalLM=_FakeAutoModelForCausalLM,
+            AutoModel=_FakeAutoModelForCausalLM,
+            CompressedTensorsConfig=_FakeCTConfig,
+        ),
+        "compressed_tensors": SimpleNamespace(__version__="0.8.0"),
+        "peft": SimpleNamespace(PeftModel=_FakePeftModel),
+    }
+
+    def _fake_import_reg(name: str, package: str | None = None) -> object:
+        return fake_registry[name] if name in fake_registry else real_import(name, package)
+
+    monkeypatch.setattr(importlib, "import_module", _fake_import_reg)
+
+    spec = HFModelSpec(
+        repo_or_path="org/Qwen2.5-W4A16",
+        lora_adapter="org/qwen-lora",
+        quantize_mode="auto-prequant",
+    )
+    wrapped = load_hf_model(spec, task="causal-lm", device="cpu", dequantize_weight_only=True)
+    assert isinstance(wrapped, _FakePeftWrap)
+    assert getattr(wrapped, "_manifolddiff_dequantized", False) is True
+    note = getattr(wrapped, "_manifolddiff_quant_note", None)
+    assert isinstance(note, str)
+    assert "dequantize" in note.lower()

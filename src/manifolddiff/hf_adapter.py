@@ -759,11 +759,6 @@ def load_hf_model(
             raise ImportError(msg) from exc
         raise
 
-    if plan.dequantized:
-        setattr(model, "_manifolddiff_dequantized", True)  # noqa: B010
-        if plan.quant_note is not None:
-            setattr(model, "_manifolddiff_quant_note", plan.quant_note)  # noqa: B010
-
     if not plan.skip_to_device:
         model = model.to(resolved_device)
 
@@ -778,6 +773,11 @@ def load_hf_model(
             use_safetensors=load_kwargs["use_safetensors"],
             trust_remote_code=load_kwargs["trust_remote_code"],
         )
+
+    if plan.dequantized:
+        setattr(model, "_manifolddiff_dequantized", True)  # noqa: B010
+        if plan.quant_note is not None:
+            setattr(model, "_manifolddiff_quant_note", plan.quant_note)  # noqa: B010
 
     model.eval()
     return model
@@ -1261,7 +1261,10 @@ def _default_study_id(spec_a: HFModelSpec, spec_b: HFModelSpec) -> str:
     part_a = _SLUG_SAFE_RE.sub("-", id_a.strip("/")).strip("-")
     part_b = _SLUG_SAFE_RE.sub("-", id_b.strip("/")).strip("-")
     raw = f"hf-{part_a}-vs-{part_b}"
-    return raw[:120]
+    if len(raw) > 120:  # noqa: PLR2004
+        digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:8]
+        return f"{raw[:111]}-{digest}"
+    return raw
 
 
 def _append_quant_notes(report: DiffReport, notes: Sequence[str]) -> DiffReport:
