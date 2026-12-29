@@ -23,6 +23,7 @@ from manifolddiff.hf_adapter import (
 from manifolddiff.io.safe_loader import SafeLoadPolicy, UnsafeCheckpointError
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable
     from pathlib import Path
 
     from manifolddiff.io.schema import DiffReport
@@ -727,6 +728,13 @@ def test_statistical_mode_applies_final_norm_and_blocks_reentrant_hook() -> None
         apply_final_norm=True,
         final_norm=lm_a.model.norm,
     )
+    registered_names = {
+        name for name, _mod in cast("Iterable[tuple[str, nn.Module]]", adapter.named_modules())
+    }
+    assert "_final_norm" not in registered_names
+    assert "_final_norm_ref" not in registered_names
+    assert list(adapter.parameters()) == []
+    assert list(adapter.state_dict().keys()) == []
     norm_tap = adapter.get_submodule("model.norm")
     layer0_tap = adapter.get_submodule("model.layers.0")
     norm_calls: list[torch.Tensor] = []

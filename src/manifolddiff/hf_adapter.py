@@ -506,11 +506,14 @@ class _HFContinuousAdapter(nn.Module):
         self._reduce_last_token = reduce_last_token
         self._prefix_embeds = prefix_embeds
         self._apply_final_norm = apply_final_norm
-        self._final_norm: nn.Module | None = (
+        resolved_norm: nn.Module | None = (
             final_norm
             if final_norm is not None
             else (_resolve_final_norm(model) if apply_final_norm else None)
         )
+        # Keep norm in a plain list (matching _wrapped_models) so nn.Module.__setattr__
+        # does not register it in named_modules(), parameters(), or state_dict().
+        self._final_norm_ref: list[nn.Module] = [resolved_norm] if resolved_norm is not None else []
         self._in_logit_lens_norm = False
         self._accepts_inputs_embeds, self._accepts_pixel_values, self._accepts_use_cache = (
             _forward_signature_flags(model)
@@ -598,14 +601,11 @@ class _HFContinuousAdapter(nn.Module):
                 tensor = _extract_tensor_output(output, target_name)
                 if self._reduce_last_token and tensor.ndim == 3:  # noqa: PLR2004
                     tensor = tensor[:, -1, :]
-                if (
-                    self._apply_final_norm
-                    and self._final_norm is not None
-                    and mod is not self._final_norm
-                ):
+                final_norm = self._final_norm_ref[0] if self._final_norm_ref else None
+                if self._apply_final_norm and final_norm is not None and mod is not final_norm:
                     self._in_logit_lens_norm = True
                     try:
-                        tensor = self._final_norm(tensor)
+                        tensor = final_norm(tensor)
                     finally:
                         self._in_logit_lens_norm = False
                 tapped = tap_mod(tensor)
