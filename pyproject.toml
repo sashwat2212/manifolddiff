@@ -55,6 +55,10 @@ hf = [
 quant = [
   "bitsandbytes>=0.44; sys_platform == 'linux'",
 ]
+quant-ext = [
+  "compressed-tensors>=0.8",
+  "gguf>=0.14",
+]
 triton = [
   "triton>=3.0; sys_platform == 'linux'",
 ]

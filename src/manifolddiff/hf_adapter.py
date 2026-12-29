@@ -7,11 +7,14 @@ import hashlib
 import importlib
 import inspect
 import json
+import logging
 import math
 import re
+import warnings
+from collections.abc import Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Final, Literal, Self, cast
 
 import numpy as np
@@ -36,6 +39,9 @@ from manifolddiff.io.safe_loader import (
     hf_load_kwargs,
     validate_checkpoint_path,
 )
+from manifolddiff.io.safe_loader import (
+    validate_gguf_filename as _validate_gguf_filename,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Iterable, Sequence
@@ -51,19 +57,44 @@ _from_numpy = cast(
 )
 _savez = cast("Callable[..., None]", getattr(np, "savez"))  # noqa: B009
 
-DTypeName = Literal["bfloat16", "float16", "float32"]
+logger = logging.getLogger(__name__)
+
+DTypeName = Literal["auto", "bfloat16", "float16", "float32"]
+ConcreteDTypeName = Literal["bfloat16", "float16", "float32"]
+QuantizeMode = Literal["none", "nf4", "auto-prequant"]
 TaskMode = Literal["auto", "causal-lm", "vision"]
 AdapterEngineMode = Literal["auto", "continuous", "statistical"]
 Modality = Literal["causal-lm", "vision"]
 
 _INSTALL_HINT: Final[str] = "uv sync --extra hf --extra quant"
+_QUANT_EXT_INSTALL_HINT: Final[str] = "uv sync --extra hf --extra quant-ext"
+_GPTQ_INSTALL_HINT: Final[str] = (
+    "Install with: uv pip install gptqmodel --no-build-isolation "
+    "(and uv sync --extra hf --extra quant-ext)."
+)
 _DEFAULT_IMAGE_SIZE: Final[int] = 224
 _DEFAULT_NUM_CHANNELS: Final[int] = 3
-_DTYPE_MAP: Final[dict[DTypeName, torch.dtype]] = {
+_DTYPE_MAP: Final[dict[ConcreteDTypeName, torch.dtype]] = {
     "bfloat16": torch.bfloat16,
     "float16": torch.float16,
     "float32": torch.float32,
 }
+_VALID_DTYPES: Final[frozenset[str]] = frozenset({"auto", "bfloat16", "float16", "float32"})
+_VALID_QUANTIZE_MODES: Final[frozenset[str]] = frozenset({"none", "nf4", "auto-prequant"})
+_QUANTIZED_MODULE_MARKERS: Final[tuple[str, ...]] = (
+    "4bit",
+    "8bit",
+    "quantlinear",
+    "wqlinear",
+    "exllama",
+    "marlin",
+    "awq",
+    "gptq",
+    "fp8",
+    "float8",
+    "compressedlinear",
+    "ggml",
+)
 _CANONICAL_BLOCK_PATTERNS: Final[tuple[re.Pattern[str], ...]] = (
     re.compile(r"^(?:.+\.)?model\.layers\.(\d+)$"),
     re.compile(r"^(?:.+\.)?transformer\.h\.(\d+)$"),
@@ -76,17 +107,20 @@ _SLUG_SAFE_RE: Final[re.Pattern[str]] = re.compile(r"[^A-Za-z0-9._-]+")
 
 @dataclass(frozen=True, slots=True)
 class HFModelSpec:
-    """Immutable specification for loading a Hugging Face model, LoRA, or NF4 checkpoint."""
+    """Immutable specification for loading a Hugging Face, LoRA, prequantized, or GGUF model."""
 
     repo_or_path: str
     revision: str = "main"
     lora_adapter: str | None = None
     quantize_nf4: bool = False
+    quantize_mode: QuantizeMode = "none"
+    gguf_file: str | None = None
     dtype: DTypeName = "bfloat16"
+    device_map: str | None = None
     policy: SafeLoadPolicy = field(default_factory=SafeLoadPolicy)
 
     def __post_init__(self) -> None:
-        """Validate non-empty identifiers and supported dtype at construction time."""
+        """Validate identifiers, dtype, quantization flags, and GGUF path safety."""
         if not self.repo_or_path.strip():
             msg = "repo_or_path must be a non-empty Hugging Face repo ID or local path."
             raise ValueError(msg)
@@ -96,9 +130,39 @@ class HFModelSpec:
         if self.lora_adapter is not None and not self.lora_adapter.strip():
             msg = "lora_adapter, when provided, must be a non-empty repo ID or local path."
             raise ValueError(msg)
-        if self.dtype not in _DTYPE_MAP:
-            msg = f"Unsupported dtype {self.dtype!r}; choose 'bfloat16', 'float16', or 'float32'."
+        if self.dtype not in _VALID_DTYPES:
+            msg = (
+                f"Unsupported dtype {self.dtype!r}; "
+                "choose 'auto', 'bfloat16', 'float16', or 'float32'."
+            )
             raise ValueError(msg)
+        if self.quantize_mode not in _VALID_QUANTIZE_MODES:
+            msg = (
+                f"Unsupported quantize_mode {self.quantize_mode!r}; "
+                "choose 'none', 'nf4', or 'auto-prequant'."
+            )
+            raise ValueError(msg)
+        if self.device_map is not None and not self.device_map.strip():
+            msg = "device_map, when provided, must be a non-empty device map string."
+            raise ValueError(msg)
+        if self.quantize_nf4 and self.quantize_mode == "auto-prequant":
+            msg = "Cannot combine quantize_nf4=True with quantize_mode='auto-prequant'."
+            raise ValueError(msg)
+        if self.gguf_file is not None:
+            normalized = _validate_gguf_filename(self.gguf_file)
+            object.__setattr__(self, "gguf_file", normalized)
+            if self.quantize_nf4 or self.quantize_mode == "nf4":
+                msg = (
+                    "Cannot combine gguf_file with bitsandbytes NF4 quantization "
+                    "(quantize_nf4 / quantize_mode='nf4')."
+                )
+                raise ValueError(msg)
+
+
+def _effective_quantize_mode(spec: HFModelSpec) -> QuantizeMode:
+    if spec.quantize_nf4 or spec.quantize_mode == "nf4":
+        return "nf4"
+    return spec.quantize_mode
 
 
 def _even_subsample(items: Sequence[str], max_items: int) -> list[str]:
@@ -210,7 +274,7 @@ def extract_lm_head_bias(model: nn.Module) -> torch.Tensor | None:
 
 
 def extract_lm_head_weight(model: nn.Module) -> torch.Tensor | None:
-    """Extract the ``(V, d_model)`` unembedding matrix without mutating model weights."""
+    """Extract the floating-point ``(V, d_model)`` unembedding matrix without mutating weights."""
     candidates: list[object] = [model]
     base_model = getattr(model, "base_model", None)
     if base_model is not None:
@@ -225,10 +289,22 @@ def extract_lm_head_weight(model: nn.Module) -> torch.Tensor | None:
             emb = getter()
             weight = _extract_2d_weight(emb)
             if weight is not None:
+                if not weight.is_floating_point():
+                    msg = (
+                        f"Extracted lm_head weight has non-floating-point dtype {weight.dtype}; "
+                        "quantized or packed lm_head layers require floating-point weights."
+                    )
+                    raise TypeError(msg)
                 return weight
         lm_head = getattr(candidate, "lm_head", None)
         weight = _extract_2d_weight(lm_head)
         if weight is not None:
+            if not weight.is_floating_point():
+                msg = (
+                    f"Extracted lm_head weight has non-floating-point dtype {weight.dtype}; "
+                    "quantized or packed lm_head layers require floating-point weights."
+                )
+                raise TypeError(msg)
             return weight
     return None
 
@@ -257,6 +333,18 @@ def _validate_hf_policy(spec: HFModelSpec) -> dict[str, bool]:
         raise UnsafeCheckpointError(msg)
 
     local_path = Path(spec.repo_or_path)
+    if spec.gguf_file is not None:
+        normalized_gguf = _validate_gguf_filename(spec.gguf_file)
+        if local_path.is_dir():
+            base_dir = local_path.resolve(strict=False)
+            candidate_gguf = (local_path / normalized_gguf).resolve(strict=False)
+            if not candidate_gguf.is_relative_to(base_dir):
+                msg = (
+                    f"Blocked GGUF file {spec.gguf_file!r} escaping directory {base_dir} "
+                    "(symlink / path traversal protection)."
+                )
+                raise UnsafeCheckpointError(msg)
+
     if local_path.is_file():
         validate_checkpoint_path(local_path, policy)
 
@@ -281,12 +369,17 @@ def _validate_hf_policy(spec: HFModelSpec) -> dict[str, bool]:
     return hf_load_kwargs(policy)
 
 
-def _import_optional(module_name: str, purpose: str) -> object:
+def _import_optional(
+    module_name: str,
+    purpose: str,
+    *,
+    install_hint: str = _INSTALL_HINT,
+) -> object:
     try:
         return importlib.import_module(module_name)
     except ModuleNotFoundError as exc:
         msg = (
-            f"{purpose} requires optional dependency {module_name!r}. Install with: {_INSTALL_HINT}"
+            f"{purpose} requires optional dependency {module_name!r}. Install with: {install_hint}"
         )
         raise ImportError(msg) from exc
 
@@ -299,33 +392,322 @@ def _require_attr(obj: object, attr: str) -> object:
     return value
 
 
+def _load_hf_config(transformers_mod: object, spec: HFModelSpec) -> object:
+    auto_config = _require_attr(transformers_mod, "AutoConfig")
+    from_pretrained_cfg = cast(
+        "Callable[..., object]",
+        _require_attr(auto_config, "from_pretrained"),
+    )
+    cfg_kwargs: dict[str, object] = {
+        "revision": spec.revision,
+        "trust_remote_code": spec.policy.trust_remote_code,
+    }
+    if spec.gguf_file is not None:
+        cfg_kwargs["gguf_file"] = spec.gguf_file
+    return from_pretrained_cfg(spec.repo_or_path, **cfg_kwargs)
+
+
+def _get_quant_field(quant_cfg: object, key: str) -> object:
+    if isinstance(quant_cfg, Mapping):
+        return cast("Mapping[str, object]", quant_cfg).get(key)
+    return getattr(quant_cfg, key, None)
+
+
+def _detect_quant_method(cfg: object) -> str | None:
+    quant_cfg = getattr(cfg, "quantization_config", None)
+    if quant_cfg is None:
+        return None
+    raw_method = _get_quant_field(quant_cfg, "quant_method")
+    if isinstance(raw_method, str) and raw_method.strip():
+        return raw_method.strip().lower()
+    cls_name = type(quant_cfg).__name__.lower()
+    if "compressedtensors" in cls_name:
+        return "compressed-tensors"
+    if "gptq" in cls_name:
+        return "gptq"
+    if "awq" in cls_name:
+        return "awq"
+    return None
+
+
+def _is_compressed_tensors_fp8(quant_cfg: object) -> bool:
+    fmt = _get_quant_field(quant_cfg, "format")
+    if isinstance(fmt, str) and ("float" in fmt.lower() or "fp8" in fmt.lower()):
+        return True
+    for key in ("quant_algo", "scheme"):
+        val = _get_quant_field(quant_cfg, key)
+        if isinstance(val, str) and "fp8" in val.lower():
+            return True
+    config_groups = _get_quant_field(quant_cfg, "config_groups")
+    if isinstance(config_groups, Mapping):
+        for group in cast("Mapping[object, object]", config_groups).values():
+            for section in ("weights", "input_activations", "output_activations"):
+                sec = _get_quant_field(group, section)
+                if sec is None:
+                    continue
+                sec_type = _get_quant_field(sec, "type")
+                sec_bits = _get_quant_field(sec, "num_bits")
+                if isinstance(sec_type, str) and sec_type.lower() == "float" and sec_bits == 8:  # noqa: PLR2004
+                    return True
+    return False
+
+
+def _is_compressed_tensors_weight_only(quant_cfg: object) -> bool:
+    if _is_compressed_tensors_fp8(quant_cfg):
+        return False
+    config_groups = _get_quant_field(quant_cfg, "config_groups")
+    if isinstance(config_groups, Mapping) and config_groups:
+        has_weights = False
+        has_activations = False
+        for group in cast("Mapping[object, object]", config_groups).values():
+            if _get_quant_field(group, "weights") is not None:
+                has_weights = True
+            if (
+                _get_quant_field(group, "input_activations") is not None
+                or _get_quant_field(group, "output_activations") is not None
+            ):
+                has_activations = True
+        return has_weights and not has_activations
+    fmt = _get_quant_field(quant_cfg, "format")
+    if isinstance(fmt, str) and fmt.lower() in {"pack-quantized", "marlin-24"}:
+        return True
+    scheme = _get_quant_field(quant_cfg, "scheme")
+    return isinstance(scheme, str) and scheme.lower() in {"w4a16", "w8a16"}
+
+
+def _cuda_capability(resolved_device: str) -> tuple[int, int] | None:
+    if not resolved_device.startswith("cuda") or not torch.cuda.is_available():
+        return None
+    dev = torch.device(resolved_device)
+    return torch.cuda.get_device_capability(dev.index)
+
+
+@dataclass(slots=True)
+class _QuantLoadPlan:
+    skip_to_device: bool
+    dequantized: bool
+    quant_note: str | None
+    quant_method: str | None
+    is_gptq_or_awq: bool
+
+
+def _configure_compressed_tensors(  # noqa: PLR0913
+    transformers_mod: object,
+    spec: HFModelSpec,
+    quant_cfg: object,
+    from_pretrained_kwargs: dict[str, object],
+    *,
+    resolved_device: str,
+    dequantize_weight_only: bool,
+) -> _QuantLoadPlan:
+    _import_optional(
+        "compressed_tensors",
+        "Loading compressed-tensors models",
+        install_hint=_QUANT_EXT_INSTALL_HINT,
+    )
+    is_fp8 = _is_compressed_tensors_fp8(quant_cfg)
+    is_weight_only = _is_compressed_tensors_weight_only(quant_cfg)
+    cap = _cuda_capability(resolved_device)
+    quant_note: str | None = None
+    dequantized = False
+
+    if is_fp8 and cap is not None and cap < (8, 9):
+        dequantized = True
+        quant_note = (
+            f"compressed-tensors FP8 dequantized on CUDA {cap[0]}.{cap[1]} "
+            "(< 8.9 Ampere/older lacks native FP8 Tensor Cores)"
+        )
+        warnings.warn(quant_note, UserWarning, stacklevel=3)
+        logger.warning(
+            quant_note,
+            extra={"event": "hf.quant.dequantize", "repo": spec.repo_or_path},
+        )
+    elif dequantize_weight_only and is_weight_only:
+        dequantized = True
+        quant_note = (
+            "compressed-tensors weight-only checkpoint dequantized "
+            "(dequantize_weight_only=True; enables exact_dual_jvp)"
+        )
+        logger.info(
+            quant_note,
+            extra={"event": "hf.quant.dequantize", "repo": spec.repo_or_path},
+        )
+
+    if dequantized:
+        ct_cls = cast(
+            "Callable[..., object]",
+            _require_attr(transformers_mod, "CompressedTensorsConfig"),
+        )
+        from_pretrained_kwargs["quantization_config"] = ct_cls(dequantize=True)
+
+    if spec.device_map is not None:
+        from_pretrained_kwargs["device_map"] = spec.device_map
+    elif resolved_device == "cuda":
+        from_pretrained_kwargs["device_map"] = "auto"
+
+    skip_to_device = (not dequantized) or ("device_map" in from_pretrained_kwargs)
+    return _QuantLoadPlan(
+        skip_to_device=skip_to_device,
+        dequantized=dequantized,
+        quant_note=quant_note,
+        quant_method="compressed-tensors",
+        is_gptq_or_awq=False,
+    )
+
+
+def _set_default_device_map(
+    spec: HFModelSpec,
+    from_pretrained_kwargs: dict[str, object],
+    resolved_device: str,
+) -> None:
+    if spec.device_map is not None:
+        from_pretrained_kwargs["device_map"] = spec.device_map
+    elif resolved_device == "cuda":
+        from_pretrained_kwargs["device_map"] = "auto"
+
+
+def _configure_nf4(
+    transformers_mod: object,
+    spec: HFModelSpec,
+    quant_method: str | None,
+    from_pretrained_kwargs: dict[str, object],
+    *,
+    resolved_device: str,
+) -> _QuantLoadPlan:
+    if quant_method in {"compressed-tensors", "gptq", "awq", "fp8"}:
+        msg = (
+            f"Cannot apply bitsandbytes NF4 on top of prequantized "
+            f"{quant_method!r} checkpoint {spec.repo_or_path!r}."
+        )
+        raise ValueError(msg)
+    _import_optional("bitsandbytes", "NF4 quantization")
+    bnb_cls = cast(
+        "Callable[..., object]",
+        _require_attr(transformers_mod, "BitsAndBytesConfig"),
+    )
+    compute_dtype = torch.bfloat16 if spec.dtype == "auto" else _DTYPE_MAP[spec.dtype]
+    from_pretrained_kwargs["quantization_config"] = bnb_cls(
+        load_in_4bit=True,
+        bnb_4bit_quant_type="nf4",
+        bnb_4bit_use_double_quant=True,
+        bnb_4bit_compute_dtype=compute_dtype,
+    )
+    _set_default_device_map(spec, from_pretrained_kwargs, resolved_device)
+    return _QuantLoadPlan(
+        skip_to_device=True,
+        dequantized=False,
+        quant_note=None,
+        quant_method="nf4",
+        is_gptq_or_awq=False,
+    )
+
+
+def _configure_quant_load(  # noqa: PLR0913
+    transformers_mod: object,
+    spec: HFModelSpec,
+    cfg: object,
+    from_pretrained_kwargs: dict[str, object],
+    *,
+    resolved_device: str,
+    load_kwargs: dict[str, bool],
+    dequantize_weight_only: bool,
+) -> _QuantLoadPlan:
+    torch_dtype: torch.dtype | Literal["auto"] = (
+        "auto" if spec.dtype == "auto" else _DTYPE_MAP[spec.dtype]
+    )
+    from_pretrained_kwargs["torch_dtype"] = torch_dtype
+
+    if spec.gguf_file is not None:
+        _import_optional("gguf", "Loading GGUF checkpoints", install_hint=_QUANT_EXT_INSTALL_HINT)
+        from_pretrained_kwargs["gguf_file"] = spec.gguf_file
+        if spec.dtype == "auto":
+            from_pretrained_kwargs["torch_dtype"] = torch.bfloat16
+        if spec.device_map is not None:
+            from_pretrained_kwargs["device_map"] = spec.device_map
+        return _QuantLoadPlan(
+            skip_to_device="device_map" in from_pretrained_kwargs,
+            dequantized=False,
+            quant_note=None,
+            quant_method="gguf",
+            is_gptq_or_awq=False,
+        )
+
+    from_pretrained_kwargs["use_safetensors"] = load_kwargs["use_safetensors"]
+    quant_method = _detect_quant_method(cfg)
+
+    if _effective_quantize_mode(spec) == "nf4":
+        return _configure_nf4(
+            transformers_mod,
+            spec,
+            quant_method,
+            from_pretrained_kwargs,
+            resolved_device=resolved_device,
+        )
+
+    if quant_method == "compressed-tensors":
+        return _configure_compressed_tensors(
+            transformers_mod,
+            spec,
+            getattr(cfg, "quantization_config", None),
+            from_pretrained_kwargs,
+            resolved_device=resolved_device,
+            dequantize_weight_only=dequantize_weight_only,
+        )
+
+    if quant_method in {"gptq", "awq"}:
+        from_pretrained_kwargs["torch_dtype"] = "auto"
+        from_pretrained_kwargs["device_map"] = (
+            spec.device_map if spec.device_map is not None else "auto"
+        )
+        return _QuantLoadPlan(
+            skip_to_device=True,
+            dequantized=False,
+            quant_note=None,
+            quant_method=quant_method,
+            is_gptq_or_awq=True,
+        )
+
+    if quant_method is not None:
+        _set_default_device_map(spec, from_pretrained_kwargs, resolved_device)
+        return _QuantLoadPlan(
+            skip_to_device=True,
+            dequantized=False,
+            quant_note=None,
+            quant_method=quant_method,
+            is_gptq_or_awq=False,
+        )
+
+    if spec.device_map is not None:
+        from_pretrained_kwargs["device_map"] = spec.device_map
+    return _QuantLoadPlan(
+        skip_to_device="device_map" in from_pretrained_kwargs,
+        dequantized=False,
+        quant_note=None,
+        quant_method=None,
+        is_gptq_or_awq=False,
+    )
+
+
 def _resolve_hf_model_class(
     transformers_mod: object,
     spec: HFModelSpec,
     task: TaskMode,
+    *,
+    cfg: object | None = None,
 ) -> object:
     if task == "causal-lm":
         return _require_attr(transformers_mod, "AutoModelForCausalLM")
     if task == "vision":
         return _require_attr(transformers_mod, "AutoModel")
 
-    auto_config = _require_attr(transformers_mod, "AutoConfig")
-    from_pretrained_cfg = cast(
-        "Callable[..., object]",
-        _require_attr(auto_config, "from_pretrained"),
-    )
-    cfg = from_pretrained_cfg(
-        spec.repo_or_path,
-        revision=spec.revision,
-        trust_remote_code=spec.policy.trust_remote_code,
-    )
-    architectures = getattr(cfg, "architectures", None) or ()
+    resolved_cfg = _load_hf_config(transformers_mod, spec) if cfg is None else cfg
+    architectures = getattr(resolved_cfg, "architectures", None) or ()
     is_causal = any(
         isinstance(arch, str) and (arch.endswith(("ForCausalLM", "LMHeadModel")))
         for arch in architectures
     )
-    if not is_causal and getattr(cfg, "vocab_size", None) is not None:
-        is_causal = getattr(cfg, "image_size", None) is None
+    if not is_causal and getattr(resolved_cfg, "vocab_size", None) is not None:
+        is_causal = getattr(resolved_cfg, "image_size", None) is None
     attr_name = "AutoModelForCausalLM" if is_causal else "AutoModel"
     return _require_attr(transformers_mod, attr_name)
 
@@ -335,46 +717,54 @@ def load_hf_model(
     *,
     task: TaskMode = "auto",
     device: str = "auto",
+    dequantize_weight_only: bool = True,
 ) -> nn.Module:
-    """Load a Hugging Face model with optional PEFT LoRA adapter and bitsandbytes NF4 quantization.
+    """Load a Hugging Face, PEFT LoRA, NF4, AWQ, GPTQ, FP8, or GGUF model safely.
 
     Strictly enforces :func:`manifolddiff.io.safe_loader.hf_load_kwargs` (CWE-502 protection)
-    and lazily imports ``transformers``, ``peft``, and ``bitsandbytes`` so the core package
-    remains 100% CPU/macOS portable.
+    and ``PurePosixPath`` GGUF filename validation while lazily importing optional dependencies
+    so the core package remains 100% CPU/macOS portable.
     """
     load_kwargs = _validate_hf_policy(spec)
     resolved_device = _resolve_device(device)
-    torch_dtype = _DTYPE_MAP[spec.dtype]
-
     transformers_mod = _import_optional("transformers", "Loading Hugging Face models")
+    cfg = _load_hf_config(transformers_mod, spec)
 
     from_pretrained_kwargs: dict[str, object] = {
         "revision": spec.revision,
-        "torch_dtype": torch_dtype,
-        "use_safetensors": load_kwargs["use_safetensors"],
         "trust_remote_code": load_kwargs["trust_remote_code"],
     }
+    plan = _configure_quant_load(
+        transformers_mod,
+        spec,
+        cfg,
+        from_pretrained_kwargs,
+        resolved_device=resolved_device,
+        load_kwargs=load_kwargs,
+        dequantize_weight_only=dequantize_weight_only,
+    )
 
-    if spec.quantize_nf4:
-        _import_optional("bitsandbytes", "NF4 quantization")
-        bnb_cls = cast(
-            "Callable[..., object]",
-            _require_attr(transformers_mod, "BitsAndBytesConfig"),
-        )
-        from_pretrained_kwargs["quantization_config"] = bnb_cls(
-            load_in_4bit=True,
-            bnb_4bit_quant_type="nf4",
-            bnb_4bit_use_double_quant=True,
-            bnb_4bit_compute_dtype=torch_dtype,
-        )
-        if resolved_device == "cuda":
-            from_pretrained_kwargs["device_map"] = "auto"
-
-    model_cls = _resolve_hf_model_class(transformers_mod, spec, task)
+    model_cls = _resolve_hf_model_class(transformers_mod, spec, task, cfg=cfg)
     from_pretrained = cast("Callable[..., nn.Module]", _require_attr(model_cls, "from_pretrained"))
-    model = from_pretrained(spec.repo_or_path, **from_pretrained_kwargs)
+    try:
+        model = from_pretrained(spec.repo_or_path, **from_pretrained_kwargs)
+    except (ImportError, ValueError) as exc:
+        err_lower = str(exc).lower()
+        if plan.is_gptq_or_awq and (
+            isinstance(exc, ImportError)
+            or any(tok in err_lower for tok in ("gptq", "awq", "marlin", "exllama"))
+        ):
+            label = (plan.quant_method or "GPTQ/AWQ").upper()
+            msg = f"Loading {label} model {spec.repo_or_path!r} failed: {exc}. {_GPTQ_INSTALL_HINT}"
+            raise ImportError(msg) from exc
+        raise
 
-    if not spec.quantize_nf4:
+    if plan.dequantized:
+        setattr(model, "_manifolddiff_dequantized", True)  # noqa: B010
+        if plan.quant_note is not None:
+            setattr(model, "_manifolddiff_quant_note", plan.quant_note)  # noqa: B010
+
+    if not plan.skip_to_device:
         model = model.to(resolved_device)
 
     if spec.lora_adapter is not None:
@@ -683,9 +1073,16 @@ def _has_quantized_modules(model: nn.Module) -> bool:
         getattr(model, "is_loaded_in_8bit", False)
     ):
         return True
+    if bool(getattr(model, "_manifolddiff_dequantized", False)):
+        return False
     for mod in model.modules():
         cls_name = type(mod).__name__.lower()
-        if "4bit" in cls_name or "8bit" in cls_name:
+        if any(marker in cls_name for marker in _QUANTIZED_MODULE_MARKERS):
+            return True
+        if (
+            getattr(mod, "qweight", None) is not None
+            or getattr(mod, "weight_packed", None) is not None
+        ):
             return True
     return False
 
@@ -841,18 +1238,44 @@ def _invoke_model_loader(
 
 def _format_model_id(spec: HFModelSpec) -> str:
     label = spec.repo_or_path
+    if spec.gguf_file is not None:
+        label = f"{label}:{PurePosixPath(spec.gguf_file).stem}"
     if spec.lora_adapter:
         label = f"{label}+lora:{spec.lora_adapter}"
-    if spec.quantize_nf4:
+    if _effective_quantize_mode(spec) == "nf4":
         label = f"{label}[nf4]"
     return label
 
 
 def _default_study_id(spec_a: HFModelSpec, spec_b: HFModelSpec) -> str:
-    part_a = _SLUG_SAFE_RE.sub("-", spec_a.repo_or_path.strip("/")).strip("-")
-    part_b = _SLUG_SAFE_RE.sub("-", spec_b.repo_or_path.strip("/")).strip("-")
+    id_a = (
+        f"{spec_a.repo_or_path}:{PurePosixPath(spec_a.gguf_file).stem}"
+        if spec_a.gguf_file is not None
+        else spec_a.repo_or_path
+    )
+    id_b = (
+        f"{spec_b.repo_or_path}:{PurePosixPath(spec_b.gguf_file).stem}"
+        if spec_b.gguf_file is not None
+        else spec_b.repo_or_path
+    )
+    part_a = _SLUG_SAFE_RE.sub("-", id_a.strip("/")).strip("-")
+    part_b = _SLUG_SAFE_RE.sub("-", id_b.strip("/")).strip("-")
     raw = f"hf-{part_a}-vs-{part_b}"
     return raw[:120]
+
+
+def _append_quant_notes(report: DiffReport, notes: Sequence[str]) -> DiffReport:
+    if not notes:
+        return report
+    joined = "; ".join(notes)
+    updated_desc = f"{report.description} [{joined}]" if report.description else joined
+    return report.model_copy(update={"description": updated_desc})
+
+
+def _collect_quant_note(model: nn.Module, label: str, out: list[str]) -> None:
+    note = getattr(model, "_manifolddiff_quant_note", None)
+    if isinstance(note, str) and note.strip():
+        out.append(f"{label}: {note.strip()}")
 
 
 def _resolve_engine_mode(
@@ -1206,7 +1629,7 @@ def _extract_single_adapter_geometry(  # noqa: PLR0913
         apply_final_norm=use_final_norm,
         final_norm=final_norm,
     )
-    is_quant = spec.quantize_nf4 or _has_quantized_modules(model)
+    is_quant = _effective_quantize_mode(spec) == "nf4" or _has_quantized_modules(model)
     head_ready = (
         _prepare_lm_head_tensor(lm_head, device)
         if (cfg.engine == "statistical" and lm_head is not None)
@@ -1373,7 +1796,9 @@ def _run_hf_diff_cached_a(  # noqa: PLR0913
         lm_head_bias=lm_head_bias_b,
         apply_final_norm=apply_final_norm,
     )
-    return compare_extracted_geometries(geo_a, geo_b, config=cfg)
+    quant_notes: list[str] = []
+    _collect_quant_note(model_b, "model_b", quant_notes)
+    return _append_quant_notes(compare_extracted_geometries(geo_a, geo_b, config=cfg), quant_notes)
 
 
 def _validate_diff_hf_args(samples: int, probes: int, seq_len: int, damping_eps: float) -> None:
@@ -1475,6 +1900,8 @@ def _run_hf_diff_sequential(  # noqa: PLR0913
             modality=calibration.modality,
             chart_extra=calibration.chart_extra,
         )
+    quant_notes: list[str] = []
+    _collect_quant_note(model_a, "model_a", quant_notes)
     del lm_head_a, lm_head_bias_a, model_a
     _release_model_memory()
 
@@ -1500,9 +1927,10 @@ def _run_hf_diff_sequential(  # noqa: PLR0913
         lm_head_bias=lm_head_bias_b,
         apply_final_norm=apply_final_norm,
     )
+    _collect_quant_note(model_b, "model_b", quant_notes)
     del lm_head_b, lm_head_bias_b, model_b
     _release_model_memory()
-    return compare_extracted_geometries(geo_a, geo_b, config=cfg)
+    return _append_quant_notes(compare_extracted_geometries(geo_a, geo_b, config=cfg), quant_notes)
 
 
 def diff_hf_models(  # noqa: PLR0913
@@ -1677,4 +2105,7 @@ def diff_hf_models(  # noqa: PLR0913
         lm_head_bias=lm_head_bias_b,
         apply_final_norm=apply_final_norm,
     )
-    return compare_extracted_geometries(geo_a, geo_b, config=cfg)
+    quant_notes: list[str] = []
+    _collect_quant_note(model_a, "model_a", quant_notes)
+    _collect_quant_note(model_b, "model_b", quant_notes)
+    return _append_quant_notes(compare_extracted_geometries(geo_a, geo_b, config=cfg), quant_notes)

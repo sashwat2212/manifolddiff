@@ -17,7 +17,13 @@ from rich.table import Table
 
 from manifolddiff import __version__
 from manifolddiff.api import BaselineMode, DemoStudyName, run_demo_study
-from manifolddiff.hf_adapter import AdapterEngineMode, HFModelSpec, diff_hf_models
+from manifolddiff.hf_adapter import (
+    AdapterEngineMode,
+    DTypeName,
+    HFModelSpec,
+    QuantizeMode,
+    diff_hf_models,
+)
 from manifolddiff.io.atlas_builder import (
     MAX_STATIC_ASSET_BYTES,
     AssetSizeLimitError,
@@ -74,6 +80,16 @@ class QuantizeChoice(StrEnum):
 
     NONE = "none"
     NF4 = "nf4"
+    AUTO_PREQUANT = "auto-prequant"
+
+
+class DTypeChoice(StrEnum):
+    """Supported floating-point load dtypes for Hugging Face models."""
+
+    AUTO = "auto"
+    BFLOAT16 = "bfloat16"
+    FLOAT16 = "float16"
+    FLOAT32 = "float32"
 
 
 class BaselineChoice(StrEnum):
@@ -211,9 +227,31 @@ def diff_command(  # noqa: PLR0913
         typer.Option(
             "--quantize-b",
             case_sensitive=False,
-            help="Optional quantization mode for model_b: none or nf4.",
+            help="Optional quantization mode for model_b: none, nf4, or auto-prequant.",
         ),
     ] = QuantizeChoice.NONE,
+    gguf_file_a: Annotated[
+        str | None,
+        typer.Option(
+            "--gguf-file-a",
+            help="Optional GGUF filename within MODEL_A repo or directory.",
+        ),
+    ] = None,
+    gguf_file_b: Annotated[
+        str | None,
+        typer.Option(
+            "--gguf-file-b",
+            help="Optional GGUF filename within MODEL_B repo or directory.",
+        ),
+    ] = None,
+    dtype: Annotated[
+        DTypeChoice,
+        typer.Option(
+            "--dtype",
+            case_sensitive=False,
+            help="Model load dtype: auto, bfloat16, float16, or float32.",
+        ),
+    ] = DTypeChoice.BFLOAT16,
     allow_unsafe_pickle: Annotated[
         bool,
         typer.Option(
@@ -333,11 +371,35 @@ def diff_command(  # noqa: PLR0913
                 trust_remote_code=trust_remote_code,
                 allow_unsafe_pickle=allow_unsafe_pickle,
             )
-            spec_a = HFModelSpec(repo_or_path=model_a, policy=policy)
+            selected_dtype: DTypeName = (
+                "auto"
+                if dtype is DTypeChoice.AUTO
+                else "float16"
+                if dtype is DTypeChoice.FLOAT16
+                else "float32"
+                if dtype is DTypeChoice.FLOAT32
+                else "bfloat16"
+            )
+            selected_quant_mode: QuantizeMode = (
+                "nf4"
+                if quantize_b is QuantizeChoice.NF4
+                else "auto-prequant"
+                if quantize_b is QuantizeChoice.AUTO_PREQUANT
+                else "none"
+            )
+            spec_a = HFModelSpec(
+                repo_or_path=model_a,
+                gguf_file=gguf_file_a,
+                dtype=selected_dtype,
+                policy=policy,
+            )
             spec_b = HFModelSpec(
                 repo_or_path=model_b,
                 lora_adapter=lora_b,
                 quantize_nf4=quantize_b is QuantizeChoice.NF4,
+                quantize_mode=selected_quant_mode,
+                gguf_file=gguf_file_b,
+                dtype=selected_dtype,
                 policy=policy,
             )
             engine_mode: AdapterEngineMode = (
