@@ -10,7 +10,7 @@ import torch
 
 FisherRaoBackend = Literal["auto", "triton", "torch"]
 
-_TRITON_MAX_BLOCK_K = 128
+_TRITON_MAX_BLOCK_K = 64
 _TRITON_MIN_BLOCK_K = 16
 _TRITON_TILE_V = 128
 _MIN_DENOM = 1e-30
@@ -92,15 +92,12 @@ def _validate_inputs(
 
 
 def _finalize_covariance_fp64(
+    running_cov: torch.Tensor,
     running_l: torch.Tensor,
-    running_mu: torch.Tensor,
-    running_second: torch.Tensor,
 ) -> torch.Tensor:
-    """Compute symmetrized ``G_FR = (S / l) - mu @ mu^T`` in ``torch.float64``."""
+    """Normalize and symmetrize Chan's centered covariance ``C / l`` in ``torch.float64``."""
     inv_l = 1.0 / running_l.to(torch.float64).clamp_min(_MIN_DENOM)
-    mu = running_mu.to(torch.float64) * inv_l.unsqueeze(-1)
-    second = running_second.to(torch.float64) * inv_l.unsqueeze(-1).unsqueeze(-1)
-    metric = second - torch.matmul(mu.unsqueeze(-1), mu.unsqueeze(-2))
+    metric = running_cov.to(torch.float64) * inv_l.unsqueeze(-1).unsqueeze(-1)
     return 0.5 * (metric + metric.transpose(-1, -2))
 
 
@@ -261,7 +258,7 @@ def _fisher_rao_triton_cuda(
         running_max = torch.full((batch_size,), float("-inf"), device=device, dtype=torch.float32)
         running_l = torch.zeros((batch_size,), device=device, dtype=torch.float32)
         running_mu = torch.zeros((batch_size, k_dim), device=device, dtype=torch.float32)
-        running_second = torch.zeros(
+        running_cov = torch.zeros(
             (batch_size, k_dim, k_dim),
             device=device,
             dtype=torch.float32,
@@ -288,7 +285,7 @@ def _fisher_rao_triton_cuda(
                 running_max,
                 running_l,
                 running_mu,
-                running_second,
+                running_cov,
                 z_tile.stride(0),
                 z_tile.stride(1),
                 dz_tile.stride(0),
@@ -296,16 +293,16 @@ def _fisher_rao_triton_cuda(
                 dz_tile.stride(2),
                 running_mu.stride(0),
                 running_mu.stride(1),
-                running_second.stride(0),
-                running_second.stride(1),
-                running_second.stride(2),
+                running_cov.stride(0),
+                running_cov.stride(1),
+                running_cov.stride(2),
                 v_len,
                 k_dim,
                 block_v=_TRITON_TILE_V,
                 block_k=block_k,
             )
 
-        return _finalize_covariance_fp64(running_l, running_mu, running_second)
+        return _finalize_covariance_fp64(running_cov, running_l)
 
 
 def fisher_rao_pullback(  # noqa: PLR0913

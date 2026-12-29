@@ -136,3 +136,6 @@ unused-ignore-comment = "warn"
 minversion = "8.0"
 testpaths = ["tests"]
 addopts = ["-ra", "--strict-markers", "--cov=manifolddiff", "--cov-report=term-missing"]
+markers = [
+  "cuda: tests requiring a CUDA GPU and Triton",
+]

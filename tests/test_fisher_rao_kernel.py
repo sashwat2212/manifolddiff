@@ -6,6 +6,9 @@ import pytest
 import torch
 
 from manifolddiff.kernels.fisher_rao_triton import (
+    _TRITON_MAX_BLOCK_K,  # pyright: ignore[reportPrivateUsage]
+    _finalize_covariance_fp64,  # pyright: ignore[reportPrivateUsage]
+    _fisher_rao_triton_cuda,  # pyright: ignore[reportPrivateUsage]
     fisher_rao_pullback,
     fisher_rao_reference,
     is_triton_available,
@@ -220,3 +223,203 @@ def test_fisher_rao_reference_quadratic_tangent_scaling_and_zero_tangents() -> N
 
     assert torch.allclose(scaled, base * (alpha**2), atol=1e-6, rtol=1e-6)
     assert torch.allclose(zeros, torch.zeros_like(base), atol=1e-12)
+
+
+def _chan_fp32_tile_merge_mirror(
+    hidden: torch.Tensor,
+    tangents: torch.Tensor,
+    lm_head_weight: torch.Tensor,
+    lm_head_bias: torch.Tensor | None = None,
+    *,
+    chunk_size: int = 128,
+) -> torch.Tensor:
+    """Pure-PyTorch FP32 mirror of ``_triton_kernel.fisher_rao_tile_kernel``."""
+    block_v = 128
+    batch_size, _ = hidden.shape
+    vocab_size = lm_head_weight.shape[0]
+    k_dim = tangents.shape[2]
+
+    h_f32 = hidden.to(torch.float32)
+    t_f32 = tangents.to(torch.float32)
+
+    run_m = torch.full((batch_size,), float("-inf"), dtype=torch.float32)
+    run_l = torch.zeros((batch_size,), dtype=torch.float32)
+    run_mu = torch.zeros((batch_size, k_dim), dtype=torch.float32)
+    run_c = torch.zeros((batch_size, k_dim, k_dim), dtype=torch.float32)
+
+    for v_start in range(0, vocab_size, chunk_size):
+        v_end = min(v_start + chunk_size, vocab_size)
+        w_tile = lm_head_weight[v_start:v_end].to(torch.float32)
+        z_tile = h_f32 @ w_tile.T
+        if lm_head_bias is not None:
+            z_tile = z_tile + lm_head_bias[v_start:v_end].to(torch.float32).unsqueeze(0)
+        dz_tile = torch.matmul(w_tile.unsqueeze(0), t_f32)
+        v_len = int(z_tile.shape[1])
+
+        for t_start in range(0, v_len, block_v):
+            t_end = min(t_start + block_v, v_len)
+            z = z_tile[:, t_start:t_end]
+            dz = dz_tile[:, t_start:t_end, :]
+
+            tile_m = z.max(dim=1).values
+            tile_m_safe = torch.where(tile_m <= -1e38, torch.zeros_like(tile_m), tile_m)
+            tile_w = torch.exp(z - tile_m_safe.unsqueeze(1))
+            tile_l = tile_w.sum(dim=1)
+            tile_l_safe = tile_l.clamp_min(1e-30)
+
+            tile_mu = torch.sum(tile_w.unsqueeze(-1) * dz, dim=1) / tile_l_safe.unsqueeze(-1)
+            dz_c = dz - tile_mu.unsqueeze(1)
+            w_dz_c = tile_w.unsqueeze(-1) * dz_c
+            tile_c = torch.matmul(w_dz_c.transpose(-1, -2), dz_c)
+
+            new_m = torch.maximum(run_m, tile_m)
+            alpha_run = torch.where(
+                run_m <= -1e38,
+                torch.zeros_like(run_m),
+                torch.exp(run_m - new_m),
+            )
+            alpha_tile = torch.where(
+                tile_m <= -1e38,
+                torch.zeros_like(tile_m),
+                torch.exp(tile_m - new_m),
+            )
+
+            w_a = run_l * alpha_run
+            w_b = tile_l * alpha_tile
+            w_new = w_a + w_b
+            w_new_safe = w_new.clamp_min(1e-30)
+
+            delta = tile_mu - run_mu
+            mu_new = run_mu + (w_b / w_new_safe).unsqueeze(-1) * delta
+            cross_w = (w_a / w_new_safe) * w_b
+            run_c = (
+                run_c * alpha_run.unsqueeze(-1).unsqueeze(-1)
+                + tile_c * alpha_tile.unsqueeze(-1).unsqueeze(-1)
+                + cross_w.unsqueeze(-1).unsqueeze(-1) * (delta.unsqueeze(-1) * delta.unsqueeze(-2))
+            )
+            run_m = new_m
+            run_l = w_new
+            run_mu = mu_new
+
+    return _finalize_covariance_fp64(run_c, run_l)
+
+
+def test_chan_fp32_tile_merge_mirror_matches_fp64_on_competing_peaked_logits() -> None:
+    # Two competing peaks across distinct chunks (80.0 vs 75.0, both chunk orders)
+    # plus a +100.0 shared tangent offset across the full vocab: uncentered FP32
+    # E[X^2] - E[X]^2 loses precision completely, whereas centered Chan merge stays PSD.
+    gen = torch.Generator().manual_seed(808)
+    batch_size, d_model, vocab_size, k = 2, 8, 512, 6
+    hidden = torch.zeros(batch_size, d_model, dtype=torch.float32)
+    hidden[0, 0] = 1.0
+    hidden[1, 0] = -1.0
+
+    lm_head_weight = torch.randn(vocab_size, d_model, generator=gen, dtype=torch.float32) * 0.01
+    lm_head_weight[:, 0] = 0.0
+    lm_head_weight[:, 1] = 1.0
+    lm_head_weight[5, 0] = -2.5
+    lm_head_weight[300, 0] = 2.5
+
+    lm_head_bias = torch.zeros(vocab_size, dtype=torch.float32)
+    lm_head_bias[5] = 77.5
+    lm_head_bias[300] = 77.5
+
+    tangents = torch.randn(batch_size, d_model, k, generator=gen, dtype=torch.float32) * 0.01
+    tangents[:, 1, :] += 100.0
+
+    expected = fisher_rao_reference(
+        hidden,
+        tangents,
+        lm_head_weight,
+        lm_head_bias=lm_head_bias,
+        chunk_size=128,
+    )
+    actual = _chan_fp32_tile_merge_mirror(
+        hidden,
+        tangents,
+        lm_head_weight,
+        lm_head_bias,
+        chunk_size=128,
+    )
+
+    assert actual.dtype == torch.float64
+    assert torch.isfinite(actual).all()
+    max_abs_diff = float((actual - expected).abs().max().item())
+    min_eig = float(_eigvalsh(actual).min().item())
+    assert max_abs_diff < 1e-6
+    assert min_eig >= -1e-7
+
+
+def test_triton_max_block_k_cap_and_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert _TRITON_MAX_BLOCK_K == 64
+
+    called = False
+
+    def _fail_if_called() -> object:
+        nonlocal called
+        called = True
+        msg = "Triton kernel must not be loaded when k > _TRITON_MAX_BLOCK_K."
+        raise AssertionError(msg)
+
+    monkeypatch.setattr(
+        "manifolddiff.kernels.fisher_rao_triton._get_compiled_triton_kernel",
+        _fail_if_called,
+    )
+
+    gen = torch.Generator().manual_seed(909)
+    hidden = torch.randn(2, 8, generator=gen, dtype=torch.float32)
+    tangents = torch.randn(2, 8, 65, generator=gen, dtype=torch.float32) * 0.1
+    lm_head_weight = torch.randn(129, 8, generator=gen, dtype=torch.float32) * 0.2
+
+    expected = fisher_rao_reference(hidden, tangents, lm_head_weight, chunk_size=64)
+    actual = _fisher_rao_triton_cuda(hidden, tangents, lm_head_weight, chunk_size=64)
+
+    assert not called
+    assert torch.allclose(actual, expected, atol=1e-12, rtol=1e-12)
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(not is_triton_available(), reason="requires CUDA + Triton")
+def test_triton_cuda_peaked_logits_psd_parity() -> None:
+    gen = torch.Generator().manual_seed(1010)
+    batch_size, d_model, vocab_size, k = 2, 8, 512, 16
+    hidden = torch.zeros(batch_size, d_model, dtype=torch.float32, device="cuda")
+    hidden[0, 0] = 1.0
+    hidden[1, 0] = -1.0
+
+    lm_head_weight = (
+        torch.randn(vocab_size, d_model, generator=gen, dtype=torch.float32).cuda() * 0.01
+    )
+    lm_head_weight[:, 0] = 0.0
+    lm_head_weight[:, 1] = 1.0
+    lm_head_weight[5, 0] = -2.5
+    lm_head_weight[300, 0] = 2.5
+
+    lm_head_bias = torch.zeros(vocab_size, dtype=torch.float32, device="cuda")
+    lm_head_bias[5] = 77.5
+    lm_head_bias[300] = 77.5
+
+    tangents = torch.randn(batch_size, d_model, k, generator=gen, dtype=torch.float32).cuda() * 0.01
+    tangents[:, 1, :] += 100.0
+
+    expected = fisher_rao_pullback(
+        hidden,
+        tangents,
+        lm_head_weight,
+        lm_head_bias=lm_head_bias,
+        chunk_size=128,
+        backend="torch",
+    )
+    actual = fisher_rao_pullback(
+        hidden,
+        tangents,
+        lm_head_weight,
+        lm_head_bias=lm_head_bias,
+        chunk_size=128,
+        backend="triton",
+    )
+
+    assert actual.dtype == torch.float64
+    assert torch.isfinite(actual).all()
+    assert float((actual - expected).abs().max().item()) < 1e-6
+    assert float(_eigvalsh(actual).min().item()) >= -1e-7
