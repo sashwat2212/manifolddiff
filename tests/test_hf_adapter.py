@@ -12,10 +12,18 @@ from torch import nn
 from torch.autograd import forward_ad
 from typer.testing import CliRunner
 
-from manifolddiff import HFModelSpec, diff_hf_models
+from manifolddiff import (
+    HFModelSpec,
+    diff_hf_models,
+    load_extracted_geometry,
+    save_extracted_geometry,
+)
+from manifolddiff.api import ExtractedGeometry
 from manifolddiff.cli import app
 from manifolddiff.hf_adapter import (
     _HFContinuousAdapter,  # pyright: ignore[reportPrivateUsage]
+    _load_cached_inputs,  # pyright: ignore[reportPrivateUsage]
+    _save_cached_inputs,  # pyright: ignore[reportPrivateUsage]
     discover_layers,
     extract_lm_head_bias,
     extract_lm_head_weight,
@@ -977,3 +985,235 @@ def test_cli_new_v030_flags_forwarded(tmp_path: Path, monkeypatch: pytest.Monkey
     assert seen_kwargs["prompts_file"] == prompts_path
     assert seen_kwargs["cache_model_a"] == cache_path
     assert seen_kwargs["apply_final_norm"] is False
+
+
+def test_cache_model_a_remaps_peft_and_cross_arch_layers(tmp_path: Path) -> None:
+    # 1. Cross-architecture cache reuse: ViT (6 encoder.layer.*) -> ConvNeXt (4 encoder.stages.*)
+    vit = _FakeViTModel(image_size=16, num_layers=6, seed=11)
+    conv = _FakeConvNeXtModel(image_size=16, num_stages=4, seed=22)
+    load_calls: list[str] = []
+
+    def _vision_loader(spec: HFModelSpec) -> nn.Module:
+        load_calls.append(spec.repo_or_path)
+        return vit if "dinov2" in spec.repo_or_path else conv
+
+    spec_vit = HFModelSpec(repo_or_path="facebook/dinov2-base", dtype="float32")
+    spec_conv = HFModelSpec(repo_or_path="facebook/convnext-base-224", dtype="float32")
+    ref_cross = diff_hf_models(
+        spec_vit,
+        spec_conv,
+        engine="auto",
+        max_layers=4,
+        probes=4,
+        samples=3,
+        seed=7,
+        model_loader=_vision_loader,
+    )
+    vit_cache = tmp_path / "vit_a.npz"
+    load_calls.clear()
+    _ = diff_hf_models(
+        spec_vit,
+        spec_vit,
+        engine="auto",
+        max_layers=6,
+        probes=4,
+        samples=3,
+        seed=7,
+        sequential=True,
+        cache_model_a=vit_cache,
+        model_loader=_vision_loader,
+    )
+    assert vit_cache.is_file()
+
+    load_calls.clear()
+    cached_cross = diff_hf_models(
+        spec_vit,
+        spec_conv,
+        engine="auto",
+        max_layers=4,
+        probes=4,
+        samples=3,
+        seed=7,
+        sequential=True,
+        cache_model_a=vit_cache,
+        model_loader=_vision_loader,
+    )
+    assert load_calls == ["facebook/convnext-base-224"]
+    assert [layer.layer_name for layer in cached_cross.layers] == [
+        layer.layer_name for layer in ref_cross.layers
+    ]
+    for ref_layer, cached_layer in zip(ref_cross.layers, cached_cross.layers, strict=True):
+        assert cached_layer.msa_distance == pytest.approx(ref_layer.msa_distance, abs=1e-10)
+
+    # 2. PEFT base_model.model.* remapping with cached Model A and layer_names=None
+    base = _FakeCausalLM(d_model=10, vocab_size=32, num_layers=3, seed=5)
+
+    class _PeftLike(nn.Module):
+        def __init__(self, inner: _FakeCausalLM) -> None:
+            super().__init__()
+            self.base_model = nn.Module()
+            self.base_model.model = inner
+
+        def get_base_model(self) -> nn.Module:
+            return cast("nn.Module", self.base_model.model)
+
+        def forward(
+            self,
+            inputs_embeds: torch.Tensor | None = None,
+            *,
+            use_cache: bool = False,
+        ) -> SimpleNamespace:
+            return cast("_FakeCausalLM", self.base_model.model)(
+                inputs_embeds=inputs_embeds, use_cache=use_cache
+            )
+
+    peft_b = _PeftLike(_FakeCausalLM(d_model=10, vocab_size=32, num_layers=3, seed=9))
+
+    def _peft_loader(spec: HFModelSpec) -> nn.Module:
+        load_calls.append(spec.repo_or_path)
+        return peft_b if spec.lora_adapter else base
+
+    spec_base = HFModelSpec(repo_or_path="Qwen/Base", dtype="float32")
+    spec_peft = HFModelSpec(repo_or_path="Qwen/Base", lora_adapter="org/lora", dtype="float32")
+    peft_cache = tmp_path / "base_a.npz"
+    load_calls.clear()
+    _ = diff_hf_models(
+        spec_base,
+        spec_base,
+        engine="statistical",
+        max_layers=2,
+        probes=4,
+        samples=3,
+        seq_len=4,
+        seed=13,
+        sequential=True,
+        cache_model_a=peft_cache,
+        model_loader=_peft_loader,
+    )
+    load_calls.clear()
+    cached_peft = diff_hf_models(
+        spec_base,
+        spec_peft,
+        engine="statistical",
+        max_layers=2,
+        probes=4,
+        samples=3,
+        seq_len=4,
+        seed=13,
+        sequential=True,
+        cache_model_a=peft_cache,
+        model_loader=_peft_loader,
+    )
+    assert load_calls == ["Qwen/Base"]
+    assert [layer.layer_name for layer in cached_peft.layers] == [
+        "model.layers.0",
+        "model.layers.2",
+    ]
+
+
+def test_cache_model_a_bfloat16_preserves_dtype_and_parity(tmp_path: Path) -> None:
+    model_a = _FakeCausalLM(d_model=16, vocab_size=64, num_layers=3, seed=4).to(torch.bfloat16)
+    model_b = _FakeCausalLM(
+        d_model=16,
+        vocab_size=64,
+        num_layers=3,
+        seed=9,
+        is_loaded_in_4bit=True,
+    ).to(torch.bfloat16)
+    load_calls: list[str] = []
+
+    def _loader(spec: HFModelSpec) -> nn.Module:
+        load_calls.append(spec.repo_or_path)
+        return model_a if spec.repo_or_path == "Qwen/BF16-A" else model_b
+
+    spec_a = HFModelSpec(repo_or_path="Qwen/BF16-A", dtype="bfloat16")
+    spec_b = HFModelSpec(repo_or_path="Qwen/BF16-B", quantize_nf4=True, dtype="bfloat16")
+
+    fresh = diff_hf_models(
+        spec_a,
+        spec_b,
+        engine="statistical",
+        max_layers=2,
+        probes=4,
+        samples=3,
+        seq_len=4,
+        seed=21,
+        model_loader=_loader,
+    )
+    cache_file = tmp_path / "bf16_a.npz"
+    load_calls.clear()
+    first = diff_hf_models(
+        spec_a,
+        spec_b,
+        engine="statistical",
+        max_layers=2,
+        probes=4,
+        samples=3,
+        seq_len=4,
+        seed=21,
+        sequential=True,
+        cache_model_a=cache_file,
+        model_loader=_loader,
+    )
+    assert load_calls == ["Qwen/BF16-A", "Qwen/BF16-B"]
+
+    inputs_cache = tmp_path / "bf16_a.inputs.npz"
+    reloaded_inputs, _, reloaded_prefix, _, _ = _load_cached_inputs(inputs_cache)
+    assert reloaded_inputs.dtype == torch.bfloat16
+    assert reloaded_prefix is not None
+    assert reloaded_prefix.dtype == torch.bfloat16
+
+    load_calls.clear()
+    cached = diff_hf_models(
+        spec_a,
+        spec_b,
+        engine="statistical",
+        max_layers=2,
+        probes=4,
+        samples=3,
+        seq_len=4,
+        seed=21,
+        sequential=True,
+        cache_model_a=cache_file,
+        model_loader=_loader,
+    )
+    assert load_calls == ["Qwen/BF16-B"]
+    assert cached.provenance.dtype == "torch.bfloat16"
+    assert cached.provenance.ad_backend == "central_fd"
+    for layer_fresh, layer_first, layer_cached in zip(
+        fresh.layers, first.layers, cached.layers, strict=True
+    ):
+        assert layer_first.msa_distance == pytest.approx(layer_fresh.msa_distance, abs=1e-10)
+        assert layer_cached.msa_distance == pytest.approx(layer_fresh.msa_distance, abs=1e-10)
+        assert layer_cached.cond_a == pytest.approx(layer_fresh.cond_a, abs=1e-10)
+        assert layer_cached.cond_b == pytest.approx(layer_fresh.cond_b, abs=1e-10)
+
+    # Also verify save_extracted_geometry / load_extracted_geometry and sample_prefixes bf16.
+    sample_pref_file = tmp_path / "pref.inputs.npz"
+    _save_cached_inputs(
+        sample_pref_file,
+        torch.randn(2, 8, dtype=torch.bfloat16),
+        [torch.randn(3, 8, dtype=torch.bfloat16), torch.randn(1, 8, dtype=torch.bfloat16)],
+        None,
+        modality="causal-lm",
+        chart_extra=None,
+    )
+    inp_r, prefs_r, _, _, _ = _load_cached_inputs(sample_pref_file)
+    assert inp_r.dtype == torch.bfloat16
+    assert prefs_r is not None
+    assert [p.dtype for p in prefs_r] == [torch.bfloat16, torch.bfloat16]
+
+    bf16_geo = ExtractedGeometry(
+        device="cuda:0",
+        dtype="torch.bfloat16",
+        chart_fingerprint="a" * 64,
+        pullbacks={"l0": torch.eye(2, dtype=torch.float64).unsqueeze(0).repeat(2, 1, 1)},
+        activations={"l0": torch.randn(2, 8, dtype=torch.bfloat16)},
+        ad_backends={"l0": "central_fd"},
+        model_id="bf16-a",
+        model_revision="main",
+    )
+    saved_geo = save_extracted_geometry(bf16_geo, tmp_path / "geo_bf16.npz")
+    loaded_geo = load_extracted_geometry(saved_geo)
+    assert loaded_geo.activations["l0"].dtype == torch.bfloat16
+    assert torch.equal(loaded_geo.activations["l0"], bf16_geo.activations["l0"])

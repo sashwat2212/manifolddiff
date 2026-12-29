@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-import math
 import subprocess
 from contextlib import nullcontext
 from dataclasses import dataclass
@@ -17,8 +16,6 @@ from typing import TYPE_CHECKING, Final, Literal, cast
 import numpy as np
 import torch
 from torch import nn
-from torch.autograd import forward_ad
-from torch.nn.attention import SDPBackend, sdpa_kernel
 
 from manifolddiff import __version__
 from manifolddiff.engines.continuous import (
@@ -27,7 +24,7 @@ from manifolddiff.engines.continuous import (
     SimpleLinearSSM,
     build_tangent_basis,
 )
-from manifolddiff.engines.dispatcher import ADBackendName, select_ad_backend
+from manifolddiff.engines.dispatcher import ADBackendName, compute_multi_layer_tangents
 from manifolddiff.io.schema import (
     SCHEMA_VERSION,
     DiffReport,
@@ -58,31 +55,40 @@ DemoStudyName = Literal["rich-vs-lazy", "rnn-vs-ssm"]
 _logger = logging.getLogger("manifolddiff")
 _CHART_SCHEMA: Final[str] = "manifolddiff-chart-v1"
 _EXTRACTED_GEO_SCHEMA: Final[str] = "manifolddiff-extracted-geometry-v1"
-_MIN_RMS_FLOOR: Final[float] = 1e-6
-_FD_WARNING_THRESHOLD: Final[float] = 0.05
-_FD_REL_STEP: Final[float] = 1e-3
-_NORM_EPS: Final[float] = 1e-12
-_FD_ULP_MULTIPLIER: Final[float] = 8.0
-_LOW_PRECISION_DTYPES: Final[frozenset[torch.dtype]] = frozenset({torch.float16, torch.bfloat16})
+_DTYPE_FROM_STR: Final[dict[str, torch.dtype]] = {
+    "torch.float16": torch.float16,
+    "torch.bfloat16": torch.bfloat16,
+    "torch.float32": torch.float32,
+    "torch.float64": torch.float64,
+    "torch.int8": torch.int8,
+    "torch.uint8": torch.uint8,
+    "torch.int16": torch.int16,
+    "torch.int32": torch.int32,
+    "torch.int64": torch.int64,
+    "torch.bool": torch.bool,
+}
 _AD_RANK: dict[ADBackendName, int] = {
     "exact_dual_jvp": 0,
     "local_vjp": 1,
     "central_fd": 2,
 }
 
-_make_dual = cast(
-    "Callable[[torch.Tensor, torch.Tensor], torch.Tensor]",
-    getattr(forward_ad, "make_dual"),  # noqa: B009
-)
-_unpack_dual = cast(
-    "Callable[[torch.Tensor], tuple[torch.Tensor, torch.Tensor | None]]",
-    getattr(forward_ad, "unpack_dual"),  # noqa: B009
-)
 _from_numpy = cast(
     "Callable[[NDArray[np.generic]], torch.Tensor]",
     getattr(torch, "from_numpy"),  # noqa: B009
 )
 _savez = cast("Callable[..., None]", getattr(np, "savez"))  # noqa: B009
+
+
+def restore_tensor_dtype(tensor: torch.Tensor, dtype_name: str | None) -> torch.Tensor:
+    """Restore a reloaded NumPy-backed tensor to its recorded PyTorch dtype (e.g. bfloat16)."""
+    if dtype_name is None:
+        return tensor
+    target = _DTYPE_FROM_STR.get(dtype_name)
+    if target is None:
+        msg = f"Unsupported cached tensor dtype {dtype_name!r}."
+        raise ValueError(msg)
+    return tensor.to(dtype=target) if tensor.dtype != target else tensor
 
 
 def _pick_ad_backend(ad_a: ADBackendName, ad_b: ADBackendName) -> ADBackendName:
@@ -200,15 +206,19 @@ def save_extracted_geometry(geo: ExtractedGeometry, path: str | Path) -> Path:
 
     arrays: dict[str, NDArray[np.generic]] = {}
     pullback_keys: dict[str, str] = {}
+    pullback_dtypes: dict[str, str] = {}
     for idx, (layer_name, tensor) in enumerate(geo.pullbacks.items()):
         key = f"pullback_{idx}"
         pullback_keys[layer_name] = key
+        pullback_dtypes[layer_name] = str(tensor.dtype)
         arrays[key] = _to_numpy_compatible(tensor).numpy()
 
     activation_keys: dict[str, str] = {}
+    activation_dtypes: dict[str, str] = {}
     for idx, (layer_name, tensor) in enumerate(geo.activations.items()):
         key = f"activation_{idx}"
         activation_keys[layer_name] = key
+        activation_dtypes[layer_name] = str(tensor.dtype)
         arrays[key] = _to_numpy_compatible(tensor).numpy()
 
     _savez(npz_path, **arrays)
@@ -222,6 +232,8 @@ def save_extracted_geometry(geo: ExtractedGeometry, path: str | Path) -> Path:
         "ad_backends": dict(geo.ad_backends),
         "pullback_keys": pullback_keys,
         "activation_keys": activation_keys,
+        "pullback_dtypes": pullback_dtypes,
+        "activation_dtypes": activation_dtypes,
     }
     meta_path.write_text(json.dumps(meta_payload, indent=2) + "\n", encoding="utf-8")
     return npz_path
@@ -280,6 +292,14 @@ def load_extracted_geometry(path: str | Path) -> ExtractedGeometry:
     ad_backends = _require_str_dict(meta, "ad_backends", meta_path)
     pullback_keys = _require_str_dict(meta, "pullback_keys", meta_path)
     activation_keys = _require_str_dict(meta, "activation_keys", meta_path)
+    pullback_dtypes = (
+        _require_str_dict(meta, "pullback_dtypes", meta_path) if "pullback_dtypes" in meta else {}
+    )
+    activation_dtypes = (
+        _require_str_dict(meta, "activation_dtypes", meta_path)
+        if "activation_dtypes" in meta
+        else {}
+    )
 
     pullbacks: dict[str, torch.Tensor] = {}
     activations: dict[str, torch.Tensor] = {}
@@ -289,14 +309,16 @@ def load_extracted_geometry(path: str | Path) -> ExtractedGeometry:
             if arr_key not in available:
                 msg = f"Missing pullback array {arr_key!r} for layer {layer_name!r} in {npz_path}."
                 raise ValueError(msg)
-            pullbacks[layer_name] = _from_numpy(np.array(archive[arr_key], copy=True))
+            arr_t = _from_numpy(np.array(archive[arr_key], copy=True))
+            pullbacks[layer_name] = restore_tensor_dtype(arr_t, pullback_dtypes.get(layer_name))
         for layer_name, arr_key in activation_keys.items():
             if arr_key not in available:
                 msg = (
                     f"Missing activation array {arr_key!r} for layer {layer_name!r} in {npz_path}."
                 )
                 raise ValueError(msg)
-            activations[layer_name] = _from_numpy(np.array(archive[arr_key], copy=True))
+            arr_t = _from_numpy(np.array(archive[arr_key], copy=True))
+            activations[layer_name] = restore_tensor_dtype(arr_t, activation_dtypes.get(layer_name))
 
     return ExtractedGeometry(
         device=device,
@@ -308,85 +330,6 @@ def load_extracted_geometry(path: str | Path) -> ExtractedGeometry:
         model_id=model_id,
         model_revision=model_revision,
     )
-
-
-def _validate_x_and_basis(x: torch.Tensor, basis: torch.Tensor) -> tuple[bool, bool]:
-    if basis.ndim != 2 or int(basis.shape[1]) <= 0:  # noqa: PLR2004
-        msg = f"basis must be 2D with probes > 0, got shape {tuple(basis.shape)}."
-        raise ValueError(msg)
-
-    basis_rows = int(basis.shape[0])
-    if x.ndim == 1:
-        if basis_rows != int(x.shape[0]):
-            msg = f"basis rows ({basis_rows}) must match x length ({int(x.shape[0])})."
-            raise ValueError(msg)
-        return False, False
-    if basis_rows == int(x.shape[-1]):
-        return True, True
-    sample_numel = math.prod(int(dim) for dim in x.shape[1:])
-    if basis_rows == sample_numel:
-        return True, False
-    if basis_rows == x.numel():
-        return False, False
-    msg = (
-        f"basis rows ({basis_rows}) must match x.shape[-1] ({int(x.shape[-1])}), "
-        f"per-sample size ({sample_numel}), or x.numel() ({x.numel()})."
-    )
-    raise ValueError(msg)
-
-
-def _expand_probe(
-    x: torch.Tensor,
-    probe_vec: torch.Tensor,
-    *,
-    batched: bool,
-    broadcast_last_dim: bool,
-) -> torch.Tensor:
-    if x.ndim == 1:
-        return probe_vec
-    if broadcast_last_dim:
-        view_shape = (1,) * (x.ndim - 1) + (int(x.shape[-1]),)
-        return probe_vec.view(view_shape).expand_as(x)
-    if batched:
-        sample_view = (1, *(int(dim) for dim in x.shape[1:]))
-        return probe_vec.reshape(sample_view).expand_as(x)
-    return probe_vec.reshape(x.shape)
-
-
-def _flatten_output(y: torch.Tensor, *, batched: bool, batch_size: int) -> torch.Tensor:
-    if batched:
-        return y.reshape(batch_size, -1)
-    return y.reshape(-1)
-
-
-def _ulp_fd_step(basis_dim: int, rms: float, dtype: torch.dtype) -> float:
-    eps_dtype = float(torch.finfo(dtype).eps)
-    return _FD_ULP_MULTIPLIER * eps_dtype * math.sqrt(float(basis_dim)) * max(rms, _MIN_RMS_FLOOR)
-
-
-def _coarser_low_precision_dtype(
-    first_dtype: torch.dtype,
-    second_dtype: torch.dtype | None,
-) -> torch.dtype:
-    if second_dtype in _LOW_PRECISION_DTYPES and (
-        float(torch.finfo(second_dtype).eps) > float(torch.finfo(first_dtype).eps)
-    ):
-        return second_dtype
-    return first_dtype
-
-
-def _coarsest_group_out_dtype(
-    primals: dict[str, torch.Tensor],
-    layer_names: Sequence[str],
-) -> torch.dtype | None:
-    coarsest: torch.dtype | None = None
-    for name in layer_names:
-        cand = primals[name].dtype
-        if cand in _LOW_PRECISION_DTYPES and (
-            coarsest is None or float(torch.finfo(cand).eps) > float(torch.finfo(coarsest).eps)
-        ):
-            coarsest = cand
-    return coarsest
 
 
 def _make_multi_layer_fn(
@@ -414,385 +357,6 @@ def _capture_multi_layer_primals(
     with torch.inference_mode():
         outs = multi_fn(sample_x)
         return {name: out.detach() for name, out in outs.items()}
-
-
-def _eval_multi_layer_fd(  # noqa: PLR0913
-    multi_fn: Callable[[torch.Tensor], dict[str, torch.Tensor]],
-    layer_names: Sequence[str],
-    x: torch.Tensor,
-    basis: torch.Tensor,
-    step: float,
-    *,
-    batched: bool,
-    broadcast_last_dim: bool,
-) -> dict[str, torch.Tensor]:
-    probes = int(basis.shape[1])
-    batch_size = int(x.shape[0]) if batched else 1
-    inv_two_h = 0.5 / step
-    cols_by_layer: dict[str, list[torch.Tensor]] = {name: [] for name in layer_names}
-
-    for j in range(probes):
-        direction = _expand_probe(
-            x,
-            basis[:, j],
-            batched=batched,
-            broadcast_last_dim=broadcast_last_dim,
-        )
-        delta = direction * step
-        pos_outs = multi_fn(x + delta)
-        neg_outs = multi_fn(x - delta)
-        for name in layer_names:
-            y_pos = pos_outs[name]
-            y_neg = neg_outs[name]
-            if y_pos.dtype in _LOW_PRECISION_DTYPES:
-                diff = (y_pos.to(torch.float32) - y_neg.to(torch.float32)) * inv_two_h
-            else:
-                diff = (y_pos - y_neg) * inv_two_h
-            cols_by_layer[name].append(
-                _flatten_output(diff, batched=batched, batch_size=batch_size)
-            )
-
-    return {name: torch.stack(cols, dim=-1) for name, cols in cols_by_layer.items()}
-
-
-def _multi_layer_central_fd(  # noqa: PLR0913
-    multi_fn: Callable[[torch.Tensor], dict[str, torch.Tensor]],
-    layer_names: Sequence[str],
-    x: torch.Tensor,
-    basis: torch.Tensor,
-    primals: dict[str, torch.Tensor],
-    *,
-    batched: bool,
-    broadcast_last_dim: bool,
-    audit_fd: bool,
-) -> tuple[dict[str, torch.Tensor], dict[str, bool]]:
-    out_dtype = _coarsest_group_out_dtype(primals, layer_names)
-    d_basis = int(basis.shape[0])
-
-    with torch.inference_mode():
-        x_f64 = x.detach().to(torch.float64)
-        rms = math.sqrt(float(torch.mean(x_f64 * x_f64).item()))
-        base_step = _FD_REL_STEP * max(rms, _MIN_RMS_FLOOR)
-        step = (
-            max(base_step, _ulp_fd_step(d_basis, rms, out_dtype))
-            if out_dtype in _LOW_PRECISION_DTYPES
-            else base_step
-        )
-
-        if x.dtype in _LOW_PRECISION_DTYPES:
-            x_f32 = x.detach().to(torch.float32)
-            basis_f32 = basis.detach().to(device=x.device, dtype=torch.float32)
-            try:
-                tangents_h = _eval_multi_layer_fd(
-                    multi_fn,
-                    layer_names,
-                    x_f32,
-                    basis_f32,
-                    step,
-                    batched=batched,
-                    broadcast_last_dim=broadcast_last_dim,
-                )
-            except RuntimeError:
-                x_eval = x
-                basis_eval = basis.detach().to(device=x.device, dtype=x.dtype)
-                eff_dtype = _coarser_low_precision_dtype(x.dtype, out_dtype)
-                step = max(base_step, _ulp_fd_step(d_basis, rms, eff_dtype))
-                tangents_h = _eval_multi_layer_fd(
-                    multi_fn,
-                    layer_names,
-                    x_eval,
-                    basis_eval,
-                    step,
-                    batched=batched,
-                    broadcast_last_dim=broadcast_last_dim,
-                )
-            else:
-                x_eval = x_f32
-                basis_eval = basis_f32
-                fallback_step = max(base_step, _ulp_fd_step(d_basis, rms, x.dtype))
-                zeroed = [
-                    name
-                    for name in layer_names
-                    if float(tangents_h[name].abs().max().item()) == 0.0
-                ]
-                if zeroed and fallback_step > step:
-                    tangents_safe = _eval_multi_layer_fd(
-                        multi_fn,
-                        zeroed,
-                        x_f32,
-                        basis_f32,
-                        fallback_step,
-                        batched=batched,
-                        broadcast_last_dim=broadcast_last_dim,
-                    )
-                    updated_any = False
-                    for name in zeroed:
-                        if float(tangents_safe[name].abs().max().item()) > 0.0:
-                            tangents_h[name] = tangents_safe[name]
-                            updated_any = True
-                    if updated_any:
-                        step = fallback_step
-        else:
-            x_eval = x
-            basis_eval = basis.detach().to(device=x.device, dtype=x.dtype)
-            tangents_h = _eval_multi_layer_fd(
-                multi_fn,
-                layer_names,
-                x_eval,
-                basis_eval,
-                step,
-                batched=batched,
-                broadcast_last_dim=broadcast_last_dim,
-            )
-
-        if not audit_fd:
-            return tangents_h, dict.fromkeys(layer_names, False)
-
-        audit_step = step * 2.0 if step > base_step else step * 0.5
-        tangents_audit = _eval_multi_layer_fd(
-            multi_fn,
-            layer_names,
-            x_eval,
-            basis_eval,
-            audit_step,
-            batched=batched,
-            broadcast_last_dim=broadcast_last_dim,
-        )
-        warnings_by_layer: dict[str, bool] = {}
-        for name in layer_names:
-            diff_f64 = (tangents_h[name] - tangents_audit[name]).to(torch.float64)
-            ref_f64 = (
-                tangents_audit[name].to(torch.float64)
-                if audit_step < step
-                else tangents_h[name].to(torch.float64)
-            )
-            diff_norm = math.sqrt(float(torch.sum(diff_f64 * diff_f64).item()))
-            ref_norm = math.sqrt(float(torch.sum(ref_f64 * ref_f64).item()))
-            rel_err = 0.0 if diff_norm == 0.0 else diff_norm / max(ref_norm, _NORM_EPS)
-            warnings_by_layer[name] = rel_err > _FD_WARNING_THRESHOLD
-        return tangents_h, warnings_by_layer
-
-
-def _multi_layer_exact_dual_jvp(  # noqa: PLR0913
-    multi_fn: Callable[[torch.Tensor], dict[str, torch.Tensor]],
-    layer_names: Sequence[str],
-    x: torch.Tensor,
-    basis: torch.Tensor,
-    primals: dict[str, torch.Tensor],
-    *,
-    batched: bool,
-    broadcast_last_dim: bool,
-    audit_fd: bool,
-) -> tuple[dict[str, torch.Tensor], dict[str, ADBackendName], dict[str, bool]]:
-    probes = int(basis.shape[1])
-    batch_size = int(x.shape[0]) if batched else 1
-    cols_by_layer: dict[str, list[torch.Tensor]] = {name: [] for name in layer_names}
-
-    try:
-        with (
-            torch.inference_mode(mode=False),
-            torch.no_grad(),
-            sdpa_kernel(SDPBackend.MATH),
-            forward_ad.dual_level(),
-        ):
-            x_primal = x.detach().clone()
-            basis_local = basis.detach().to(device=x.device, dtype=x.dtype).clone()
-            for j in range(probes):
-                tangent_in = _expand_probe(
-                    x_primal,
-                    basis_local[:, j],
-                    batched=batched,
-                    broadcast_last_dim=broadcast_last_dim,
-                )
-                dual_in = _make_dual(x_primal, tangent_in)
-                dual_outs = multi_fn(dual_in)
-                for name in layer_names:
-                    primal_out, tangent_out = _unpack_dual(dual_outs[name])
-                    if tangent_out is None:
-                        tangent_out = torch.zeros_like(primal_out)
-                    cols_by_layer[name].append(
-                        _flatten_output(tangent_out, batched=batched, batch_size=batch_size)
-                    )
-    except NotImplementedError:
-        fd_tangents, fd_warnings = _multi_layer_central_fd(
-            multi_fn,
-            layer_names,
-            x,
-            basis,
-            primals,
-            batched=batched,
-            broadcast_last_dim=broadcast_last_dim,
-            audit_fd=audit_fd,
-        )
-        return (
-            fd_tangents,
-            dict.fromkeys(layer_names, "central_fd"),
-            fd_warnings,
-        )
-
-    return (
-        {name: torch.stack(cols, dim=-1) for name, cols in cols_by_layer.items()},
-        dict.fromkeys(layer_names, "exact_dual_jvp"),
-        dict.fromkeys(layer_names, False),
-    )
-
-
-def _multi_layer_local_vjp(  # noqa: PLR0913
-    multi_fn: Callable[[torch.Tensor], dict[str, torch.Tensor]],
-    layer_names: Sequence[str],
-    x: torch.Tensor,
-    basis: torch.Tensor,
-    *,
-    batched: bool,
-    broadcast_last_dim: bool,
-) -> dict[str, torch.Tensor]:
-    batch_size = int(x.shape[0]) if batched else 1
-    results: dict[str, torch.Tensor] = {}
-
-    with torch.inference_mode(mode=False), torch.enable_grad():
-        x_req = x.detach().clone()
-        x_req.requires_grad = True
-        basis_local = basis.detach().to(device=x.device, dtype=x.dtype)
-        probes = int(basis_local.shape[1])
-        outs = multi_fn(x_req)
-
-        flat_outs: dict[str, torch.Tensor] = {}
-        tasks: list[tuple[str, int]] = []
-        rows_by_layer: dict[str, list[torch.Tensor]] = {}
-        for name in layer_names:
-            y_flat = _flatten_output(outs[name], batched=batched, batch_size=batch_size)
-            flat_outs[name] = y_flat
-            d_out = int(y_flat.shape[-1])
-            if not y_flat.requires_grad:
-                zero_shape = (batch_size, d_out, probes) if batched else (d_out, probes)
-                results[name] = torch.zeros(zero_shape, device=y_flat.device, dtype=y_flat.dtype)
-            else:
-                rows_by_layer[name] = []
-                tasks.extend((name, coord) for coord in range(d_out))
-
-        total_tasks = len(tasks)
-        for task_idx, (name, coord) in enumerate(tasks):
-            y_flat = flat_outs[name]
-            grad_out = torch.zeros_like(y_flat)
-            if batched:
-                grad_out[:, coord] = 1.0
-            else:
-                grad_out[coord] = 1.0
-
-            grad_result = cast(
-                "tuple[torch.Tensor | None, ...]",
-                torch.autograd.grad(
-                    y_flat,
-                    x_req,
-                    grad_outputs=grad_out,
-                    retain_graph=task_idx < total_tasks - 1,
-                    allow_unused=True,
-                ),
-            )
-            grad_x_opt = grad_result[0]
-            grad_x = torch.zeros_like(x_req) if grad_x_opt is None else grad_x_opt
-            if batched and broadcast_last_dim:
-                d_in = int(x_req.shape[-1])
-                grad_summed = grad_x.reshape(batch_size, -1, d_in).sum(dim=1)
-                row = torch.matmul(grad_summed, basis_local)
-            elif batched:
-                row = torch.matmul(grad_x.reshape(batch_size, -1), basis_local)
-            else:
-                row = torch.matmul(grad_x.reshape(-1), basis_local)
-            rows_by_layer[name].append(row.detach())
-
-        for name, rows in rows_by_layer.items():
-            results[name] = torch.stack(rows, dim=-2)
-
-    return results
-
-
-def _compute_multi_layer_tangents(  # noqa: PLR0913
-    model: nn.Module,
-    layer_names: Sequence[str],
-    sample_x: torch.Tensor,
-    basis: torch.Tensor,
-    primals: dict[str, torch.Tensor],
-    *,
-    is_quantized: bool,
-    config: DiffConfig,
-) -> tuple[dict[str, torch.Tensor], dict[str, ADBackendName], dict[str, bool]]:
-    batched, broadcast_last_dim = _validate_x_and_basis(sample_x, basis)
-    batch_size = int(sample_x.shape[0]) if batched else 1
-    grouped: dict[ADBackendName, list[str]] = {
-        "exact_dual_jvp": [],
-        "local_vjp": [],
-        "central_fd": [],
-    }
-    for name in layer_names:
-        primal = primals[name]
-        d_out = (
-            int(primal.shape[-1])
-            if config.engine == "statistical"
-            else int(_flatten_output(primal, batched=batched, batch_size=batch_size).shape[-1])
-        )
-        backend = select_ad_backend(
-            is_quantized,
-            seq_len=config.seq_len,
-            d_out=d_out,
-            probes=config.probes,
-            force_backend=config.force_ad,
-        )
-        grouped[backend].append(name)
-
-    tangents_all: dict[str, torch.Tensor] = {}
-    backends_all: dict[str, ADBackendName] = {}
-    warnings_all: dict[str, bool] = {}
-
-    jvp_layers = grouped["exact_dual_jvp"]
-    if jvp_layers:
-        t_jvp, b_jvp, w_jvp = _multi_layer_exact_dual_jvp(
-            _make_multi_layer_fn(model, jvp_layers),
-            jvp_layers,
-            sample_x,
-            basis,
-            primals,
-            batched=batched,
-            broadcast_last_dim=broadcast_last_dim,
-            audit_fd=config.audit_fd,
-        )
-        tangents_all.update(t_jvp)
-        backends_all.update(b_jvp)
-        warnings_all.update(w_jvp)
-
-    vjp_layers = grouped["local_vjp"]
-    if vjp_layers:
-        t_vjp = _multi_layer_local_vjp(
-            _make_multi_layer_fn(model, vjp_layers),
-            vjp_layers,
-            sample_x,
-            basis,
-            batched=batched,
-            broadcast_last_dim=broadcast_last_dim,
-        )
-        tangents_all.update(t_vjp)
-        for name in vjp_layers:
-            backends_all[name] = "local_vjp"
-            warnings_all[name] = False
-
-    fd_layers = grouped["central_fd"]
-    if fd_layers:
-        t_fd, w_fd = _multi_layer_central_fd(
-            _make_multi_layer_fn(model, fd_layers),
-            fd_layers,
-            sample_x,
-            basis,
-            primals,
-            batched=batched,
-            broadcast_last_dim=broadcast_last_dim,
-            audit_fd=config.audit_fd,
-        )
-        tangents_all.update(t_fd)
-        for name in fd_layers:
-            backends_all[name] = "central_fd"
-        warnings_all.update(w_fd)
-
-    return tangents_all, backends_all, warnings_all
 
 
 def _pullback_from_layer_tangents(
@@ -895,14 +459,18 @@ def extract_model_geometry(  # noqa: PLR0913
                     activations_accum[disp_name].append(
                         primals[raw_name].detach().reshape(1, -1).cpu()
                     )
-            tangents_by_layer, backends_by_layer, warnings_by_layer = _compute_multi_layer_tangents(
-                model,
+            tangents_by_layer, backends_by_layer, warnings_by_layer = compute_multi_layer_tangents(
+                lambda group_layers: _make_multi_layer_fn(model, group_layers),
                 layer_names,
                 sample_x,
                 basis,
                 primals,
                 is_quantized=is_quantized,
-                config=cfg,
+                seq_len=cfg.seq_len,
+                probes=cfg.probes,
+                use_last_dim_d_out=(cfg.engine == "statistical"),
+                force_backend=cfg.force_ad,
+                audit_fd=cfg.audit_fd,
             )
             for raw_name, disp_name in zip(layer_names, display_names, strict=True):
                 g_cpu = _pullback_from_layer_tangents(

@@ -26,6 +26,7 @@ from manifolddiff.api import (
     compare_extracted_geometries,
     extract_model_geometry,
     load_extracted_geometry,
+    restore_tensor_dtype,
     save_extracted_geometry,
 )
 from manifolddiff.calibration_prompts import DEFAULT_CALIBRATION_PROMPTS, load_prompts_file
@@ -946,6 +947,25 @@ def _tensor_to_numpy(tensor: torch.Tensor) -> NDArray[np.generic]:
     return cast("NDArray[np.generic]", cpu_t.numpy())
 
 
+def _remap_extracted_geometry(
+    geo: ExtractedGeometry,
+    map_aligned: Sequence[tuple[str, str]],
+) -> ExtractedGeometry:
+    """Remap an extracted geometry's layer keys according to ``(canonical, source)`` pairs."""
+    return ExtractedGeometry(
+        device=geo.device,
+        dtype=geo.dtype,
+        chart_fingerprint=geo.chart_fingerprint,
+        pullbacks={canon: geo.pullbacks[src] for canon, src in map_aligned},
+        activations={
+            canon: geo.activations[src] for canon, src in map_aligned if src in geo.activations
+        },
+        ad_backends={canon: geo.ad_backends[src] for canon, src in map_aligned},
+        model_id=geo.model_id,
+        model_revision=geo.model_revision,
+    )
+
+
 def _save_cached_inputs(  # noqa: PLR0913
     inputs_path: Path,
     inputs: torch.Tensor,
@@ -967,6 +987,17 @@ def _save_cached_inputs(  # noqa: PLR0913
     arrays["has_chart_extra"] = np.array([has_extra], dtype=np.int64)
     if chart_extra is not None:
         arrays["chart_extra_bytes"] = np.frombuffer(chart_extra.encode("utf-8"), dtype=np.uint8)
+    dtype_meta = {
+        "inputs_dtype": str(inputs.dtype),
+        "prefix_embeds_dtype": str(prefix_embeds.dtype) if prefix_embeds is not None else None,
+        "sample_prefix_dtypes": (
+            [str(pref.dtype) for pref in sample_prefixes] if sample_prefixes is not None else None
+        ),
+    }
+    arrays["dtype_meta_bytes"] = np.frombuffer(
+        json.dumps(dtype_meta).encode("utf-8"),
+        dtype=np.uint8,
+    )
     _savez(inputs_path, **arrays)
 
 
@@ -996,6 +1027,25 @@ def _load_cached_inputs(
         if "chart_extra_bytes" in files:
             raw_bytes = np.array(archive["chart_extra_bytes"], copy=True).tobytes()
             chart_extra = raw_bytes.decode("utf-8")
+        if "dtype_meta_bytes" in files:
+            raw_dtype = np.array(archive["dtype_meta_bytes"], copy=True).tobytes()
+            dtype_meta = cast("dict[str, object]", json.loads(raw_dtype.decode("utf-8")))
+            inputs_dtype = dtype_meta.get("inputs_dtype")
+            if isinstance(inputs_dtype, str):
+                inputs = restore_tensor_dtype(inputs, inputs_dtype)
+            prefix_dtype = dtype_meta.get("prefix_embeds_dtype")
+            if prefix_embeds is not None and isinstance(prefix_dtype, str):
+                prefix_embeds = restore_tensor_dtype(prefix_embeds, prefix_dtype)
+            raw_pref_dtypes = dtype_meta.get("sample_prefix_dtypes")
+            if sample_prefixes is not None and isinstance(raw_pref_dtypes, list):
+                pref_dtypes = cast("list[object]", raw_pref_dtypes)
+                if len(pref_dtypes) != len(sample_prefixes):
+                    msg = f"Corrupt sample_prefix_dtypes length in {inputs_path}."
+                    raise ValueError(msg)
+                sample_prefixes = [
+                    restore_tensor_dtype(pref, d_name) if isinstance(d_name, str) else pref
+                    for pref, d_name in zip(sample_prefixes, pref_dtypes, strict=True)
+                ]
     return inputs, sample_prefixes, prefix_embeds, modality, chart_extra
 
 
@@ -1294,7 +1344,10 @@ def _run_hf_diff_cached_a(  # noqa: PLR0913
             use_real_prompts=use_real_prompts,
         )
     layers_a = list(geo_a.pullbacks.keys())
-    _, _, map_b = _align_layers_from_a(layers_a, model_b, layer_names, max_layers)
+    map_a = [(name, name) for name in layers_a]
+    _, map_a_aligned, map_b = _align_layers_from_a(layers_a, model_b, layer_names, max_layers)
+    if map_a_aligned != map_a:
+        geo_a = _remap_extracted_geometry(geo_a, map_a_aligned)
     chunk_size = min(4096, int(lm_head_b.shape[0])) if lm_head_b is not None else 4096
     cfg = _make_diff_config(
         spec_a,
@@ -1435,20 +1488,7 @@ def _run_hf_diff_sequential(  # noqa: PLR0913
         layers_a, model_b, layer_names, max_layers
     )
     if map_a_aligned != map_a:
-        geo_a = ExtractedGeometry(
-            device=geo_a.device,
-            dtype=geo_a.dtype,
-            chart_fingerprint=geo_a.chart_fingerprint,
-            pullbacks={canon: geo_a.pullbacks[src] for canon, src in map_a_aligned},
-            activations={
-                canon: geo_a.activations[src]
-                for canon, src in map_a_aligned
-                if src in geo_a.activations
-            },
-            ad_backends={canon: geo_a.ad_backends[src] for canon, src in map_a_aligned},
-            model_id=geo_a.model_id,
-            model_revision=geo_a.model_revision,
-        )
+        geo_a = _remap_extracted_geometry(geo_a, map_a_aligned)
     _ = canonical_layers
     geo_b = _extract_single_adapter_geometry(
         model_b,
