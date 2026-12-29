@@ -362,7 +362,11 @@ export const ManifoldCanvas3D = forwardRef<ManifoldCanvas3DHandle, ManifoldCanva
         return null;
       } finally {
         applySceneTheme(themeRef.current);
-        renderer.render(scene, camera);
+        try {
+          renderer.render(scene, camera);
+        } catch {
+          // Context lost during restore render; keep catch fallback return value
+        }
       }
     };
 

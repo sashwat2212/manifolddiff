@@ -288,7 +288,12 @@ export default function App() {
     setExportingShareCard(true);
     try {
       const snapshot = canvas3DRef.current?.capturePng() ?? null;
-      const blob = await renderStudyShareCard(loadedStudy.summary, snapshot);
+      const blob = await renderStudyShareCard(
+        loadedStudy.summary,
+        snapshot,
+        undefined,
+        loadedStudy.source,
+      );
       downloadPngBlob(blob, `manifolddiff-${loadedStudy.summary.study_id}-share-card.png`);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));

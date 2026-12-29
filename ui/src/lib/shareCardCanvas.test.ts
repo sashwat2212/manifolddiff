@@ -404,6 +404,21 @@ describe('formatStudyShareCardModel & fallback curve', () => {
     expect(JSON.stringify(withNulls)).not.toMatch(/NaN|undefined/);
   });
 
+  it('emits local browser RAM provenance badge for locally dropped JSON/Parquet reports', async () => {
+    const study = loadRealQwenSummary();
+    const jsonModel = formatStudyShareCardModel(study, undefined, 'local-json');
+    const parquetModel = formatStudyShareCardModel(study, undefined, 'local-parquet');
+    expect(jsonModel.provenanceBadge).toBe('Local Browser RAM Report');
+    expect(parquetModel.provenanceBadge).toBe('Local Browser RAM Report');
+
+    const env = installCanvasMocks();
+    activeRestore = env.restore;
+    const blob = await renderStudyShareCard(study, null, undefined, 'local-json');
+    expect(blob.type).toBe('image/png');
+    expect(env.drawnTexts).toContain('Local Browser RAM Report');
+    expect(env.drawnTexts).not.toContain('CUDA GPU Verified');
+  });
+
   it('computes finite fallback CKA-vs-MSA curve coordinates and CI ribbon', () => {
     const study = loadRealQwenSummary();
     const curve = buildFallbackCurvePoints(study.layers, {
@@ -456,6 +471,21 @@ describe('formatLeaderboardShareCardModel', () => {
     const model = formatLeaderboardShareCardModel(makeLeaderboardDataset(entries));
     expect(model.rows.length).toBeLessThan(entries.length);
     expect(model.overflowCount).toBe(entries.length - model.rows.length);
+  });
+
+  it('uses cka_vs_msa scatter fallback when GSM8K exists only past MAX_LEADERBOARD_ROWS', () => {
+    const entries = Array.from({ length: 12 }, (_, idx) =>
+      makeLeaderboardEntry({
+        variant: `variant-${idx}`,
+        study_id: `study-${idx}`,
+        gsm8k_acc: idx >= 10 ? 74.5 : null,
+        gsm8k_delta: idx >= 10 ? -3.1 : null,
+      }),
+    );
+    const model = formatLeaderboardShareCardModel(makeLeaderboardDataset(entries));
+    expect(model.rows).toHaveLength(10);
+    expect(model.overflowCount).toBe(2);
+    expect(model.scatterMode).toBe('cka_vs_msa');
   });
 });
 

@@ -3,6 +3,7 @@ import {
   type LayerMetricsRecord,
   type LeaderboardDataset,
   type LeaderboardEntry,
+  type LoadedStudyData,
   type StudySummary,
 } from '../types/atlas';
 
@@ -170,8 +171,11 @@ function formatUtcDate(raw: string): string {
   return /^\d{4}-\d{2}-\d{2}$/.test(datePart) ? datePart : truncateText(raw, 20);
 }
 
-function formatProvenanceMeta(study: StudySummary): { badge: string; color: string } {
-  const kind = classifyStudyProvenance(study.study_id, 'atlas', study.provenance.device);
+function formatProvenanceMeta(
+  study: StudySummary,
+  source: LoadedStudyData['source'] = 'atlas',
+): { badge: string; color: string } {
+  const kind = classifyStudyProvenance(study.study_id, source, study.provenance.device);
   if (kind === 'paper-repro') {
     return { badge: 'arXiv:2603.28764 Reproduction', color: SHARE_CARD_PALETTE.ckaNavy };
   }
@@ -179,7 +183,7 @@ function formatProvenanceMeta(study: StudySummary): { badge: string; color: stri
     return { badge: 'CUDA GPU Verified', color: SHARE_CARD_PALETTE.verifiedGreen };
   }
   if (kind === 'local-report') {
-    return { badge: 'Local Browser Report', color: SHARE_CARD_PALETTE.verifiedGreen };
+    return { badge: 'Local Browser RAM Report', color: SHARE_CARD_PALETTE.verifiedGreen };
   }
   return {
     badge: `Local Reference (${study.provenance.device || 'cpu'})`,
@@ -207,8 +211,9 @@ function findPeakGapLayer(layers: readonly LayerMetricsRecord[]): {
 export function formatStudyShareCardModel(
   study: StudySummary,
   leaderboardRow?: LeaderboardEntry,
+  source: LoadedStudyData['source'] = 'atlas',
 ): StudyShareCardViewModel {
-  const prov = formatProvenanceMeta(study);
+  const prov = formatProvenanceMeta(study, source);
   const summary = study.metrics_summary;
   const peakGap = findPeakGapLayer(study.layers);
   const peakGapVal = finiteOrNull(summary.max_divergence_gap) ?? 0;
@@ -357,8 +362,8 @@ function formatCorrPair(pearson: number | null, spearman: number | null): string
 export function formatLeaderboardShareCardModel(
   dataset: LeaderboardDataset,
 ): LeaderboardShareCardViewModel {
-  const hasGsm8k = dataset.entries.some((e) => finiteOrNull(e.gsm8k_acc) !== null);
   const visible = dataset.entries.slice(0, MAX_LEADERBOARD_ROWS);
+  const hasGsm8k = visible.some((e) => finiteOrNull(e.gsm8k_acc) !== null);
   const overflowCount = Math.max(0, dataset.entries.length - visible.length);
 
   const rows: LeaderboardRowViewModel[] = visible.map((entry) => ({
@@ -711,8 +716,9 @@ export async function renderStudyShareCard(
   study: StudySummary,
   canvas3dDataUrl: string | null,
   leaderboardRow?: LeaderboardEntry,
+  source: LoadedStudyData['source'] = 'atlas',
 ): Promise<Blob> {
-  const model = formatStudyShareCardModel(study, leaderboardRow);
+  const model = formatStudyShareCardModel(study, leaderboardRow, source);
   const { canvas, ctx } = createPlateCanvas();
   const snapshot = await loadImageDataUrl(canvas3dDataUrl);
 
