@@ -268,6 +268,37 @@ def diff_command(  # noqa: PLR0913
         bool,
         typer.Option("--html", help="Also emit a zero-CDN self-contained report.html."),
     ] = False,
+    apply_final_norm: Annotated[
+        bool,
+        typer.Option(
+            "--apply-final-norm/--no-apply-final-norm",
+            help="Apply final RMSNorm/LayerNorm in statistical (Logit-Lens) mode.",
+        ),
+    ] = True,
+    sequential: Annotated[
+        bool,
+        typer.Option(
+            "--sequential",
+            help="Load and extract Model A and Model B sequentially to halve peak VRAM.",
+        ),
+    ] = False,
+    prompts_file: Annotated[
+        Path | None,
+        typer.Option(
+            "--prompts-file",
+            exists=True,
+            dir_okay=False,
+            readable=True,
+            help="Optional .txt or .jsonl file of calibration prompts for CausalLM runs.",
+        ),
+    ] = None,
+    cache_model_a: Annotated[
+        Path | None,
+        typer.Option(
+            "--cache-model-a",
+            help="Optional .npz path to save or reuse Model A extracted geometry.",
+        ),
+    ] = None,
     fail_on_msa_distance: Annotated[
         float | None,
         typer.Option(
@@ -317,30 +348,29 @@ def diff_command(  # noqa: PLR0913
                 else "auto"
             )
             resolved_probes = 8 if probes is None else probes
-            if baseline_mode == "all":
-                report = diff_hf_models(
-                    spec_a,
-                    spec_b,
-                    engine=engine_mode,
-                    layer_names=parsed_layers,
-                    probes=resolved_probes,
-                    samples=samples,
-                    seed=seed,
-                    damping_eps=damping,
-                )
-            else:
-                report = diff_hf_models(
-                    spec_a,
-                    spec_b,
-                    engine=engine_mode,
-                    layer_names=parsed_layers,
-                    probes=resolved_probes,
-                    samples=samples,
-                    seed=seed,
-                    damping_eps=damping,
-                    baselines=baseline_mode,
-                )
-        except (ImportError, UnsafeCheckpointError, ValueError, KeyError) as exc:
+            report = diff_hf_models(
+                spec_a,
+                spec_b,
+                engine=engine_mode,
+                layer_names=parsed_layers,
+                probes=resolved_probes,
+                samples=samples,
+                seed=seed,
+                damping_eps=damping,
+                baselines=baseline_mode,
+                apply_final_norm=apply_final_norm,
+                sequential=sequential,
+                prompts_file=prompts_file,
+                cache_model_a=cache_model_a,
+            )
+        except (
+            ImportError,
+            UnsafeCheckpointError,
+            ValueError,
+            TypeError,
+            KeyError,
+            FileNotFoundError,
+        ) as exc:
             _err_console.print(f"ManifoldDiff failed: {exc}")
             raise typer.Exit(code=1) from exc
     else:

@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, cast
 import pytest
 import torch
 from torch import nn
+from torch.autograd import forward_ad
 from typer.testing import CliRunner
 
 from manifolddiff import HFModelSpec, diff_hf_models
@@ -23,10 +24,19 @@ from manifolddiff.hf_adapter import (
 from manifolddiff.io.safe_loader import SafeLoadPolicy, UnsafeCheckpointError
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Callable, Iterable
     from pathlib import Path
 
     from manifolddiff.io.schema import DiffReport
+
+_make_dual = cast(
+    "Callable[[torch.Tensor, torch.Tensor], torch.Tensor]",
+    getattr(forward_ad, "make_dual"),  # noqa: B009
+)
+_unpack_dual = cast(
+    "Callable[[torch.Tensor], tuple[torch.Tensor, torch.Tensor | None]]",
+    getattr(forward_ad, "unpack_dual"),  # noqa: B009
+)
 
 _runner = CliRunner()
 
@@ -501,6 +511,11 @@ def test_cli_diff_hf_models_flags_and_error_handling(
         samples: int = 16,
         seed: int = 42,
         damping_eps: float = 1e-5,
+        baselines: str = "all",
+        apply_final_norm: bool = True,
+        sequential: bool = False,
+        prompts_file: Path | None = None,
+        cache_model_a: Path | None = None,
     ) -> DiffReport:
         captured_specs.append((spec_a, spec_b, layer_names))
         resolved = (
@@ -509,6 +524,9 @@ def test_cli_diff_hf_models_flags_and_error_handling(
             else "statistical"
             if engine == "statistical"
             else "auto"
+        )
+        resolved_baselines = (
+            "none" if baselines == "none" else "cka" if baselines == "cka" else "all"
         )
 
         def _pick_lm(spec: HFModelSpec) -> nn.Module:
@@ -523,6 +541,11 @@ def test_cli_diff_hf_models_flags_and_error_handling(
             samples=samples,
             seed=seed,
             damping_eps=damping_eps,
+            baselines=resolved_baselines,
+            apply_final_norm=apply_final_norm,
+            sequential=sequential,
+            prompts_file=prompts_file,
+            cache_model_a=cache_model_a,
             model_loader=_pick_lm,
         )
 
@@ -760,3 +783,197 @@ def test_statistical_mode_applies_final_norm_and_blocks_reentrant_hook() -> None
     assert torch.allclose(layer0_calls[0], expected_l0, atol=1e-5)
     assert len(norm_calls) == 1
     assert torch.allclose(norm_calls[0], expected_norm, atol=1e-5)
+
+
+def test_per_sample_variable_length_prefixes_perturb_last_token_only() -> None:
+    d_model = 8
+    gen = torch.Generator().manual_seed(2026)
+
+    class _SpyCausalLM(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.proj = nn.Linear(d_model, d_model)
+            self.recorded_embeds: list[tuple[torch.Tensor, torch.Tensor | None]] = []
+
+        def forward(
+            self,
+            inputs_embeds: torch.Tensor | None = None,
+            *,
+            use_cache: bool = False,
+        ) -> SimpleNamespace:
+            _ = use_cache
+            assert inputs_embeds is not None
+            primal, tangent = _unpack_dual(inputs_embeds)
+            self.recorded_embeds.append(
+                (
+                    primal.detach().clone(),
+                    None if tangent is None else tangent.detach().clone(),
+                )
+            )
+            h = self.proj(inputs_embeds)
+            return SimpleNamespace(last_hidden_state=h)
+
+    spy = _SpyCausalLM()
+    prefixes = [
+        torch.randn(2, d_model, generator=gen),
+        torch.randn(5, d_model, generator=gen),
+        torch.empty(0, d_model),
+    ]
+    adapter = _HFContinuousAdapter(
+        spy,
+        layer_map=[("proj", "proj")],
+        modality="causal-lm",
+        reduce_last_token=True,
+        sample_prefixes=prefixes,
+    )
+
+    last_tokens = torch.randn(3, d_model, generator=gen)
+    delta = torch.randn(1, d_model, generator=gen) * 0.05
+
+    with pytest.raises(IndexError, match="sample_idx"), adapter.sample_context(3):
+        pass
+
+    for idx, prefix in enumerate(prefixes):
+        spy.recorded_embeds.clear()
+        x = last_tokens[idx : idx + 1]
+        with adapter.sample_context(idx):
+            # 1. Forward-mode dual perturbation: prefix carries zero tangent; last token matches.
+            with forward_ad.dual_level():
+                dual_in = _make_dual(x, delta)
+                _ = adapter(dual_in)
+            primal_dual, tan_dual = spy.recorded_embeds[-1]
+            assert primal_dual.shape == (1, prefix.shape[0] + 1, d_model)
+            assert torch.allclose(primal_dual[:, -1, :], x)
+            assert tan_dual is not None
+            assert torch.allclose(tan_dual[:, -1, :], delta)
+            if prefix.shape[0] > 0:
+                assert torch.equal(primal_dual[:, :-1, :], prefix.unsqueeze(0))
+                assert torch.equal(tan_dual[:, :-1, :], torch.zeros_like(prefix.unsqueeze(0)))
+
+            # 2. Finite-difference perturbation: prefix stays bit-identical across +/- delta.
+            with torch.no_grad():
+                _ = adapter(x + delta)
+                _ = adapter(x - delta)
+            pos_primal, _ = spy.recorded_embeds[-2]
+            neg_primal, _ = spy.recorded_embeds[-1]
+            if prefix.shape[0] > 0:
+                assert torch.equal(pos_primal[:, :-1, :], prefix.unsqueeze(0))
+                assert torch.equal(neg_primal[:, :-1, :], prefix.unsqueeze(0))
+            assert torch.allclose(pos_primal[:, -1, :] - neg_primal[:, -1, :], 2.0 * delta)
+
+
+def test_diff_hf_models_sequential_and_cache_reuse(tmp_path: Path) -> None:
+    model_a = _FakeCausalLM(d_model=12, vocab_size=48, num_layers=4, seed=3)
+    model_b = _FakeCausalLM(d_model=12, vocab_size=48, num_layers=4, seed=8)
+    load_calls: list[str] = []
+
+    def _loader(spec: HFModelSpec) -> nn.Module:
+        load_calls.append(spec.repo_or_path)
+        return model_a if spec.repo_or_path == "Qwen/A" else model_b
+
+    spec_a = HFModelSpec(repo_or_path="Qwen/A", dtype="float32")
+    spec_b = HFModelSpec(repo_or_path="Qwen/B", dtype="float32")
+
+    ref = diff_hf_models(
+        spec_a,
+        spec_b,
+        engine="statistical",
+        max_layers=2,
+        probes=4,
+        samples=3,
+        seq_len=4,
+        seed=11,
+        model_loader=_loader,
+    )
+    cache_file = tmp_path / "qwen_a.npz"
+    load_calls.clear()
+    seq_first = diff_hf_models(
+        spec_a,
+        spec_b,
+        engine="statistical",
+        max_layers=2,
+        probes=4,
+        samples=3,
+        seq_len=4,
+        seed=11,
+        sequential=True,
+        cache_model_a=cache_file,
+        model_loader=_loader,
+    )
+    assert load_calls == ["Qwen/A", "Qwen/B"]
+    assert cache_file.is_file()
+
+    load_calls.clear()
+    seq_cached = diff_hf_models(
+        spec_a,
+        spec_b,
+        engine="statistical",
+        max_layers=2,
+        probes=4,
+        samples=3,
+        seq_len=4,
+        seed=11,
+        sequential=True,
+        cache_model_a=cache_file,
+        model_loader=_loader,
+    )
+    assert load_calls == ["Qwen/B"]
+    for layer_ref, layer_first, layer_cached in zip(
+        ref.layers, seq_first.layers, seq_cached.layers, strict=True
+    ):
+        assert layer_first.msa_distance == pytest.approx(layer_ref.msa_distance, abs=1e-10)
+        assert layer_cached.msa_distance == pytest.approx(layer_ref.msa_distance, abs=1e-10)
+
+
+def test_cli_new_v030_flags_forwarded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    lm_a = _FakeCausalLM(d_model=8, vocab_size=32, num_layers=2, seed=1)
+    lm_b = _FakeCausalLM(d_model=8, vocab_size=32, num_layers=2, seed=2)
+    seen_kwargs: dict[str, object] = {}
+
+    def _pick(spec: HFModelSpec) -> nn.Module:
+        return lm_a if spec.repo_or_path == "Qwen/A" else lm_b
+
+    def _fake_diff(
+        spec_a: HFModelSpec,
+        spec_b: HFModelSpec,
+        **kwargs: object,
+    ) -> DiffReport:
+        seen_kwargs.update(kwargs)
+        return diff_hf_models(
+            spec_a,
+            spec_b,
+            engine="statistical",
+            probes=2,
+            samples=2,
+            model_loader=_pick,
+        )
+
+    prompts_path = tmp_path / "p.txt"
+    prompts_path.write_text("Prompt one.\n\nPrompt two.\n", encoding="utf-8")
+    cache_path = tmp_path / "a.npz"
+    monkeypatch.setattr("manifolddiff.cli.diff_hf_models", _fake_diff)
+    res = _runner.invoke(
+        app,
+        [
+            "diff",
+            "Qwen/A",
+            "Qwen/B",
+            "--sequential",
+            "--prompts-file",
+            str(prompts_path),
+            "--cache-model-a",
+            str(cache_path),
+            "--no-apply-final-norm",
+            "--probes",
+            "2",
+            "--samples",
+            "2",
+            "--out",
+            str(tmp_path / "out"),
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    assert seen_kwargs["sequential"] is True
+    assert seen_kwargs["prompts_file"] == prompts_path
+    assert seen_kwargs["cache_model_a"] == cache_path
+    assert seen_kwargs["apply_final_norm"] is False

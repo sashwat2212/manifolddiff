@@ -2,18 +2,33 @@
 
 from __future__ import annotations
 
+import gc
+import hashlib
 import importlib
 import inspect
+import json
 import math
 import re
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Final, Literal, Self, cast
 
+import numpy as np
 import torch
 from torch import nn
 
-from manifolddiff.api import BaselineMode, DiffConfig, EngineMode, diff_modules
+from manifolddiff.api import (
+    BaselineMode,
+    DiffConfig,
+    EngineMode,
+    ExtractedGeometry,
+    compare_extracted_geometries,
+    extract_model_geometry,
+    load_extracted_geometry,
+    save_extracted_geometry,
+)
+from manifolddiff.calibration_prompts import DEFAULT_CALIBRATION_PROMPTS, load_prompts_file
 from manifolddiff.io.safe_loader import (
     SafeLoadPolicy,
     UnsafeCheckpointError,
@@ -22,11 +37,18 @@ from manifolddiff.io.safe_loader import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Sequence
+    from collections.abc import Callable, Generator, Iterable, Sequence
 
+    from numpy.typing import NDArray
     from torch.utils.hooks import RemovableHandle
 
     from manifolddiff.io.schema import DiffReport
+
+_from_numpy = cast(
+    "Callable[[NDArray[np.generic]], torch.Tensor]",
+    getattr(torch, "from_numpy"),  # noqa: B009
+)
+_savez = cast("Callable[..., None]", getattr(np, "savez"))  # noqa: B009
 
 DTypeName = Literal["bfloat16", "float16", "float32"]
 TaskMode = Literal["auto", "causal-lm", "vision"]
@@ -495,6 +517,7 @@ class _HFContinuousAdapter(nn.Module):
         modality: Modality,
         reduce_last_token: bool,
         prefix_embeds: torch.Tensor | None = None,
+        sample_prefixes: Sequence[torch.Tensor] | None = None,
         apply_final_norm: bool = False,
         final_norm: nn.Module | None = None,
     ) -> None:
@@ -505,6 +528,10 @@ class _HFContinuousAdapter(nn.Module):
         self._modality: Modality = modality
         self._reduce_last_token = reduce_last_token
         self._prefix_embeds = prefix_embeds
+        self._sample_prefixes: list[torch.Tensor] | None = (
+            list(sample_prefixes) if sample_prefixes is not None else None
+        )
+        self._active_sample_idx: int | None = None
         self._apply_final_norm = apply_final_norm
         resolved_norm: nn.Module | None = (
             final_norm
@@ -556,6 +583,22 @@ class _HFContinuousAdapter(nn.Module):
         self._wrapped_models[0].train(mode)
         return self
 
+    @contextmanager
+    def sample_context(self, sample_idx: int) -> Generator[None]:
+        """Bind the per-sample prefix embedding for ``sample_idx`` during forward calls."""
+        if self._sample_prefixes is not None and not (0 <= sample_idx < len(self._sample_prefixes)):
+            msg = (
+                f"sample_idx {sample_idx} out of range for {len(self._sample_prefixes)} "
+                "sample prefixes."
+            )
+            raise IndexError(msg)
+        prev_idx = self._active_sample_idx
+        self._active_sample_idx = sample_idx
+        try:
+            yield
+        finally:
+            self._active_sample_idx = prev_idx
+
     def _run_underlying(self, x: torch.Tensor) -> object:
         model = self._wrapped_models[0]
         if x.is_floating_point() and (
@@ -568,10 +611,16 @@ class _HFContinuousAdapter(nn.Module):
             )
         if self._modality == "causal-lm":
             last_tok = x.unsqueeze(1) if x.ndim == 2 else x  # noqa: PLR2004
-            if self._prefix_embeds is not None and x.ndim == 2:  # noqa: PLR2004
-                prefix = self._prefix_embeds.to(device=x.device, dtype=x.dtype).expand(
-                    int(x.shape[0]), -1, -1
-                )
+            prefix_src: torch.Tensor | None = None
+            if self._sample_prefixes is not None and self._active_sample_idx is not None:
+                prefix_src = self._sample_prefixes[self._active_sample_idx]
+            elif self._prefix_embeds is not None:
+                prefix_src = self._prefix_embeds
+            if prefix_src is not None and prefix_src.numel() > 0 and x.ndim == 2:  # noqa: PLR2004
+                prefix = prefix_src.detach().to(device=x.device, dtype=x.dtype)
+                if prefix.ndim == 2:  # noqa: PLR2004
+                    prefix = prefix.unsqueeze(0)
+                prefix = prefix.expand(int(x.shape[0]), -1, -1)
                 embeds = torch.cat((prefix, last_tok), dim=1)
             else:
                 embeds = last_tok
@@ -714,6 +763,45 @@ def _strip_peft_prefix(name: str) -> str:
     return name
 
 
+def _align_layers_from_a(
+    layers_a: Sequence[str],
+    model_b: nn.Module,
+    layer_names: Sequence[str] | None,
+    max_layers: int,
+) -> tuple[list[str], list[tuple[str, str]], list[tuple[str, str]]]:
+    if layer_names is not None:
+        if not layer_names:
+            msg = "layer_names, when provided, must contain at least one layer name."
+            raise ValueError(msg)
+        canonical = list(layer_names)
+        pairs = [(name, name) for name in canonical]
+        return canonical, pairs, pairs
+
+    layers_b = discover_layers(model_b, max_layers=max_layers)
+    list_a = list(layers_a)
+    if list_a == layers_b:
+        pairs = [(name, name) for name in list_a]
+        return list_a, pairs, pairs
+
+    stripped_a = [_strip_peft_prefix(name) for name in list_a]
+    stripped_b = [_strip_peft_prefix(name) for name in layers_b]
+    if stripped_a == stripped_b:
+        map_a = list(zip(stripped_a, list_a, strict=True))
+        map_b = list(zip(stripped_a, layers_b, strict=True))
+        return stripped_a, map_a, map_b
+
+    n_aligned = min(len(list_a), len(layers_b))
+    sub_a = _even_subsample(list_a, n_aligned)
+    sub_b = _even_subsample(layers_b, n_aligned)
+    canonical = [
+        f"stage_{idx} ({a.replace('.', '/')} vs {b.replace('.', '/')})"
+        for idx, (a, b) in enumerate(zip(sub_a, sub_b, strict=True))
+    ]
+    map_a = list(zip(canonical, sub_a, strict=True))
+    map_b = list(zip(canonical, sub_b, strict=True))
+    return canonical, map_a, map_b
+
+
 def _align_layers(
     model_a: nn.Module,
     model_b: nn.Module,
@@ -729,28 +817,7 @@ def _align_layers(
         return canonical, pairs, pairs
 
     layers_a = discover_layers(model_a, max_layers=max_layers)
-    layers_b = discover_layers(model_b, max_layers=max_layers)
-    if layers_a == layers_b:
-        pairs = [(name, name) for name in layers_a]
-        return layers_a, pairs, pairs
-
-    stripped_a = [_strip_peft_prefix(name) for name in layers_a]
-    stripped_b = [_strip_peft_prefix(name) for name in layers_b]
-    if stripped_a == stripped_b:
-        map_a = list(zip(stripped_a, layers_a, strict=True))
-        map_b = list(zip(stripped_a, layers_b, strict=True))
-        return stripped_a, map_a, map_b
-
-    n_aligned = min(len(layers_a), len(layers_b))
-    sub_a = _even_subsample(layers_a, n_aligned)
-    sub_b = _even_subsample(layers_b, n_aligned)
-    canonical = [
-        f"stage_{idx} ({a.replace('.', '/')} vs {b.replace('.', '/')})"
-        for idx, (a, b) in enumerate(zip(sub_a, sub_b, strict=True))
-    ]
-    map_a = list(zip(canonical, sub_a, strict=True))
-    map_b = list(zip(canonical, sub_b, strict=True))
-    return canonical, map_a, map_b
+    return _align_layers_from_a(layers_a, model_b, layer_names=None, max_layers=max_layers)
 
 
 def _invoke_model_loader(
@@ -851,6 +918,553 @@ def _build_calibration_inputs(  # noqa: PLR0913
     return images, None
 
 
+def _prepare_lm_head_tensor(tensor: torch.Tensor, device: torch.device) -> torch.Tensor:
+    """Keep lm_head on ``device`` in its native float dtype without full-matrix fp32 copies."""
+    if tensor.device == device and tensor.is_floating_point():
+        return tensor.detach()
+    target_dtype = tensor.dtype if tensor.is_floating_point() else torch.float32
+    return tensor.detach().to(device=device, dtype=target_dtype)
+
+
+def _release_model_memory() -> None:
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+
+def _cache_file_paths(cache_path: Path) -> tuple[Path, Path, Path]:
+    npz_path = cache_path if cache_path.suffix == ".npz" else Path(f"{cache_path}.npz")
+    meta_path = npz_path.with_name(f"{npz_path.stem}.meta.json")
+    inputs_path = npz_path.with_name(f"{npz_path.stem}.inputs.npz")
+    return npz_path, meta_path, inputs_path
+
+
+def _tensor_to_numpy(tensor: torch.Tensor) -> NDArray[np.generic]:
+    cpu_t = tensor.detach().cpu().contiguous()
+    if cpu_t.dtype == torch.bfloat16:
+        cpu_t = cpu_t.to(torch.float32)
+    return cast("NDArray[np.generic]", cpu_t.numpy())
+
+
+def _save_cached_inputs(  # noqa: PLR0913
+    inputs_path: Path,
+    inputs: torch.Tensor,
+    sample_prefixes: Sequence[torch.Tensor] | None,
+    prefix_embeds: torch.Tensor | None,
+    *,
+    modality: Modality,
+    chart_extra: str | None,
+) -> None:
+    inputs_path.parent.mkdir(parents=True, exist_ok=True)
+    arrays: dict[str, NDArray[np.generic]] = {"inputs": _tensor_to_numpy(inputs)}
+    if prefix_embeds is not None:
+        arrays["prefix_embeds"] = _tensor_to_numpy(prefix_embeds)
+    if sample_prefixes is not None:
+        for idx, pref in enumerate(sample_prefixes):
+            arrays[f"sample_prefix_{idx}"] = _tensor_to_numpy(pref)
+    arrays["modality_flag"] = np.array([1 if modality == "causal-lm" else 0], dtype=np.int64)
+    has_extra = 1 if chart_extra is not None else 0
+    arrays["has_chart_extra"] = np.array([has_extra], dtype=np.int64)
+    if chart_extra is not None:
+        arrays["chart_extra_bytes"] = np.frombuffer(chart_extra.encode("utf-8"), dtype=np.uint8)
+    _savez(inputs_path, **arrays)
+
+
+def _load_cached_inputs(
+    inputs_path: Path,
+) -> tuple[torch.Tensor, list[torch.Tensor] | None, torch.Tensor | None, Modality, str | None]:
+    with np.load(inputs_path, allow_pickle=False) as archive:
+        files = set(archive.files)
+        inputs = _from_numpy(np.array(archive["inputs"], copy=True))
+        prefix_embeds = (
+            _from_numpy(np.array(archive["prefix_embeds"], copy=True))
+            if "prefix_embeds" in files
+            else None
+        )
+        prefix_names = sorted(
+            (name for name in files if name.startswith("sample_prefix_")),
+            key=lambda s: int(s.removeprefix("sample_prefix_")),
+        )
+        sample_prefixes = (
+            [_from_numpy(np.array(archive[name], copy=True)) for name in prefix_names]
+            if prefix_names
+            else None
+        )
+        mod_flag = int(np.array(archive["modality_flag"], copy=True).item())
+        modality: Modality = "causal-lm" if mod_flag == 1 else "vision"
+        chart_extra: str | None = None
+        if "chart_extra_bytes" in files:
+            raw_bytes = np.array(archive["chart_extra_bytes"], copy=True).tobytes()
+            chart_extra = raw_bytes.decode("utf-8")
+    return inputs, sample_prefixes, prefix_embeds, modality, chart_extra
+
+
+def _resolve_prompt_texts(prompts_file: Path | str | None, samples: int) -> list[str]:
+    if prompts_file is not None:
+        loaded = load_prompts_file(Path(prompts_file), max_samples=samples)
+        if len(loaded) < samples:
+            msg = f"Prompt file {prompts_file} provided {len(loaded)} prompts; need >= {samples}."
+            raise ValueError(msg)
+        return loaded[:samples]
+    default_pool = DEFAULT_CALIBRATION_PROMPTS
+    return [default_pool[idx % len(default_pool)] for idx in range(samples)]
+
+
+def _prompt_chart_extra(prompt_texts: Sequence[str], seq_len: int) -> str:
+    return hashlib.sha256(
+        json.dumps({"prompts": list(prompt_texts), "seq_len": seq_len}).encode("utf-8")
+    ).hexdigest()
+
+
+def _build_prompt_calibration_inputs(  # noqa: PLR0913
+    model: nn.Module,
+    spec: HFModelSpec,
+    *,
+    prompts_file: Path | str | None,
+    samples: int,
+    seq_len: int,
+    device: torch.device,
+    dtype: torch.dtype,
+) -> tuple[torch.Tensor, list[torch.Tensor], str]:
+    prompt_texts = _resolve_prompt_texts(prompts_file, samples)
+    getter = getattr(model, "get_input_embeddings", None)
+    if not callable(getter):
+        msg = "Model does not expose get_input_embeddings() required for prompt calibration."
+        raise TypeError(msg)
+    emb_module = cast("Callable[[torch.Tensor], torch.Tensor]", getter())
+    if emb_module is None:
+        msg = "Model get_input_embeddings() returned None."
+        raise TypeError(msg)
+
+    transformers_mod = _import_optional("transformers", "Tokenizing calibration prompts")
+    auto_tok = _require_attr(transformers_mod, "AutoTokenizer")
+    from_pretrained = cast("Callable[..., object]", _require_attr(auto_tok, "from_pretrained"))
+    tokenizer = cast(
+        "Callable[..., object]",
+        from_pretrained(
+            spec.repo_or_path,
+            revision=spec.revision,
+            trust_remote_code=spec.policy.trust_remote_code,
+        ),
+    )
+
+    emb_param = next(
+        (p for p in getattr(emb_module, "parameters", tuple)() if p.is_floating_point()),
+        None,
+    )
+    emb_device = emb_param.device if emb_param is not None else device
+
+    sample_prefixes: list[torch.Tensor] = []
+    last_tokens: list[torch.Tensor] = []
+    for prompt in prompt_texts:
+        encoded = cast(
+            "dict[str, torch.Tensor]",
+            tokenizer(
+                prompt,
+                return_tensors="pt",
+                truncation=True,
+                max_length=seq_len,
+                add_special_tokens=True,
+            ),
+        )
+        token_ids = encoded["input_ids"]
+        if token_ids.numel() < 1:
+            msg = f"Tokenizer produced empty input_ids for prompt: {prompt[:40]!r}."
+            raise ValueError(msg)
+        with torch.no_grad():
+            embeds = emb_module(token_ids.to(emb_device)).squeeze(0).detach().to(device="cpu")
+        sample_prefixes.append(embeds[:-1].contiguous())
+        last_tokens.append(embeds[-1].contiguous())
+
+    inputs = torch.stack(last_tokens, dim=0).to(device=device, dtype=dtype)
+    chart_extra = _prompt_chart_extra(prompt_texts, seq_len)
+    return inputs, sample_prefixes, chart_extra
+
+
+@dataclass(slots=True)
+class _CalibrationBundle:
+    inputs: torch.Tensor
+    prefix_embeds: torch.Tensor | None
+    sample_prefixes: list[torch.Tensor] | None
+    modality: Modality
+    chart_extra: str | None
+
+
+def _build_single_model_calibration(  # noqa: PLR0913
+    model_a: nn.Module,
+    spec_a: HFModelSpec,
+    *,
+    modality: Modality,
+    lm_head_a: torch.Tensor | None,
+    samples: int,
+    seq_len: int,
+    seed: int,
+    device: torch.device,
+    dtype: torch.dtype,
+    prompts_file: Path | str | None,
+    use_real_prompts: bool,
+) -> _CalibrationBundle:
+    if modality == "causal-lm" and (prompts_file is not None or use_real_prompts):
+        inputs, sample_prefixes, chart_extra = _build_prompt_calibration_inputs(
+            model_a,
+            spec_a,
+            prompts_file=prompts_file,
+            samples=samples,
+            seq_len=seq_len,
+            device=device,
+            dtype=dtype,
+        )
+        return _CalibrationBundle(inputs, None, sample_prefixes, modality, chart_extra)
+
+    inputs, prefix_embeds = _build_calibration_inputs(
+        model_a,
+        model_a,
+        modality=modality,
+        lm_head_a=lm_head_a,
+        lm_head_b=lm_head_a,
+        samples=samples,
+        seq_len=seq_len,
+        seed=seed,
+        device=device,
+        dtype=dtype,
+    )
+    return _CalibrationBundle(inputs, prefix_embeds, None, modality, None)
+
+
+def _extract_single_adapter_geometry(  # noqa: PLR0913
+    model: nn.Module,
+    spec: HFModelSpec,
+    layer_map: Sequence[tuple[str, str]],
+    calibration: _CalibrationBundle,
+    cfg: DiffConfig,
+    *,
+    lm_head: torch.Tensor | None,
+    lm_head_bias: torch.Tensor | None,
+    apply_final_norm: bool,
+) -> ExtractedGeometry:
+    device, dtype = _infer_model_device_dtype(model)
+    reduce_last = cfg.engine == "statistical"
+    use_final_norm = apply_final_norm and cfg.engine == "statistical"
+    final_norm = _resolve_final_norm(model) if use_final_norm else None
+    adapter = _HFContinuousAdapter(
+        model,
+        layer_map=layer_map,
+        modality=calibration.modality,
+        reduce_last_token=reduce_last,
+        prefix_embeds=calibration.prefix_embeds,
+        sample_prefixes=calibration.sample_prefixes,
+        apply_final_norm=use_final_norm,
+        final_norm=final_norm,
+    )
+    is_quant = spec.quantize_nf4 or _has_quantized_modules(model)
+    head_ready = (
+        _prepare_lm_head_tensor(lm_head, device)
+        if (cfg.engine == "statistical" and lm_head is not None)
+        else None
+    )
+    bias_ready = (
+        _prepare_lm_head_tensor(lm_head_bias, device)
+        if (cfg.engine == "statistical" and lm_head_bias is not None)
+        else None
+    )
+    sample_ctx_fn = adapter.sample_context if calibration.sample_prefixes is not None else None
+    canonical = [name for name, _ in layer_map]
+    inputs_for_model = calibration.inputs.to(device=device)
+    return extract_model_geometry(
+        adapter,
+        inputs_for_model,
+        canonical,
+        config=cfg,
+        lm_head=head_ready,
+        lm_head_bias=bias_ready,
+        is_quantized=is_quant,
+        model_id=_format_model_id(spec),
+        model_revision=spec.revision,
+        sample_context_fn=sample_ctx_fn,
+        device=device,
+        dtype=dtype,
+        chart_extra=calibration.chart_extra,
+    )
+
+
+def _infer_modality(
+    model: nn.Module,
+    resolved_engine: EngineMode,
+    lm_head: torch.Tensor | None,
+) -> Modality:
+    has_pixel = _forward_signature_flags(model)[1]
+    if resolved_engine == "continuous" and has_pixel:
+        return "vision"
+    if resolved_engine == "statistical" or _is_causal_lm_model(model, lm_head):
+        return "causal-lm"
+    return "vision"
+
+
+def _make_diff_config(  # noqa: PLR0913
+    spec_a: HFModelSpec,
+    spec_b: HFModelSpec,
+    *,
+    resolved_engine: EngineMode,
+    probes: int,
+    seed: int,
+    damping_eps: float,
+    baselines: BaselineMode,
+    seq_len: int,
+    chunk_size: int,
+    study_id: str | None,
+    title: str | None,
+    description: str,
+) -> DiffConfig:
+    return DiffConfig(
+        engine=resolved_engine,
+        probes=probes,
+        seed=seed,
+        damping_eps=damping_eps,
+        baselines=baselines,
+        seq_len=seq_len,
+        chunk_size=chunk_size,
+        study_id=study_id or _default_study_id(spec_a, spec_b),
+        title=title or f"{_format_model_id(spec_a)} vs. {_format_model_id(spec_b)}",
+        description=description,
+        model_a_id=_format_model_id(spec_a),
+        model_a_revision=spec_a.revision,
+        model_b_id=_format_model_id(spec_b),
+        model_b_revision=spec_b.revision,
+    )
+
+
+def _run_hf_diff_cached_a(  # noqa: PLR0913
+    spec_a: HFModelSpec,
+    spec_b: HFModelSpec,
+    *,
+    npz_path: Path,
+    inputs_path: Path,
+    loader: Callable[..., nn.Module],
+    task_hint: TaskMode,
+    engine: AdapterEngineMode,
+    layer_names: Sequence[str] | None,
+    max_layers: int,
+    probes: int,
+    samples: int,
+    seq_len: int,
+    seed: int,
+    damping_eps: float,
+    baselines: BaselineMode,
+    study_id: str | None,
+    title: str | None,
+    description: str,
+    apply_final_norm: bool,
+    prompts_file: Path | str | None,
+    use_real_prompts: bool,
+) -> DiffReport:
+    geo_a = load_extracted_geometry(npz_path)
+    model_b = _invoke_model_loader(loader, spec_b, task=task_hint).eval()
+    lm_head_b = extract_lm_head_weight(model_b)
+    lm_head_bias_b = extract_lm_head_bias(model_b)
+    resolved_engine = _resolve_engine_mode(engine, lm_head_b, lm_head_b)
+    device_b, dtype_b = _infer_model_device_dtype(model_b)
+    if inputs_path.is_file():
+        inp_t, sample_prefixes, prefix_embeds, modality, chart_extra = _load_cached_inputs(
+            inputs_path
+        )
+        if modality == "causal-lm" and (prompts_file is not None or use_real_prompts):
+            expected_extra = _prompt_chart_extra(
+                _resolve_prompt_texts(prompts_file, samples),
+                seq_len,
+            )
+            if chart_extra != expected_extra:
+                msg = f"Cached inputs in {inputs_path} do not match the requested prompts/seq_len."
+                raise ValueError(msg)
+        calibration = _CalibrationBundle(
+            inp_t, prefix_embeds, sample_prefixes, modality, chart_extra
+        )
+    else:
+        modality = _infer_modality(model_b, resolved_engine, lm_head_b)
+        calibration = _build_single_model_calibration(
+            model_b,
+            spec_b,
+            modality=modality,
+            lm_head_a=lm_head_b,
+            samples=samples,
+            seq_len=seq_len,
+            seed=seed,
+            device=device_b,
+            dtype=dtype_b,
+            prompts_file=prompts_file,
+            use_real_prompts=use_real_prompts,
+        )
+    layers_a = list(geo_a.pullbacks.keys())
+    _, _, map_b = _align_layers_from_a(layers_a, model_b, layer_names, max_layers)
+    chunk_size = min(4096, int(lm_head_b.shape[0])) if lm_head_b is not None else 4096
+    cfg = _make_diff_config(
+        spec_a,
+        spec_b,
+        resolved_engine=resolved_engine,
+        probes=probes,
+        seed=seed,
+        damping_eps=damping_eps,
+        baselines=baselines,
+        seq_len=seq_len,
+        chunk_size=chunk_size,
+        study_id=study_id,
+        title=title,
+        description=description,
+    )
+    geo_b = _extract_single_adapter_geometry(
+        model_b,
+        spec_b,
+        map_b,
+        calibration,
+        cfg,
+        lm_head=lm_head_b,
+        lm_head_bias=lm_head_bias_b,
+        apply_final_norm=apply_final_norm,
+    )
+    return compare_extracted_geometries(geo_a, geo_b, config=cfg)
+
+
+def _validate_diff_hf_args(samples: int, probes: int, seq_len: int, damping_eps: float) -> None:
+    if samples < 2:  # noqa: PLR2004
+        msg = f"samples must be >= 2, got {samples}."
+        raise ValueError(msg)
+    if probes < 1:
+        msg = f"probes must be >= 1, got {probes}."
+        raise ValueError(msg)
+    if seq_len < 1:
+        msg = f"seq_len must be >= 1, got {seq_len}."
+        raise ValueError(msg)
+    if damping_eps <= 0.0:
+        msg = f"damping_eps must be > 0, got {damping_eps}."
+        raise ValueError(msg)
+
+
+def _run_hf_diff_sequential(  # noqa: PLR0913
+    spec_a: HFModelSpec,
+    spec_b: HFModelSpec,
+    *,
+    loader: Callable[..., nn.Module],
+    task_hint: TaskMode,
+    engine: AdapterEngineMode,
+    layer_names: Sequence[str] | None,
+    max_layers: int,
+    probes: int,
+    samples: int,
+    seq_len: int,
+    seed: int,
+    damping_eps: float,
+    baselines: BaselineMode,
+    study_id: str | None,
+    title: str | None,
+    description: str,
+    apply_final_norm: bool,
+    prompts_file: Path | str | None,
+    use_real_prompts: bool,
+    cache_paths: tuple[Path, Path, Path] | None,
+) -> DiffReport:
+    model_a = _invoke_model_loader(loader, spec_a, task=task_hint).eval()
+    lm_head_a = extract_lm_head_weight(model_a)
+    lm_head_bias_a = extract_lm_head_bias(model_a)
+    resolved_engine = _resolve_engine_mode(engine, lm_head_a, lm_head_a)
+    modality = _infer_modality(model_a, resolved_engine, lm_head_a)
+    device_a, dtype_a = _infer_model_device_dtype(model_a)
+    calibration = _build_single_model_calibration(
+        model_a,
+        spec_a,
+        modality=modality,
+        lm_head_a=lm_head_a,
+        samples=samples,
+        seq_len=seq_len,
+        seed=seed,
+        device=device_a,
+        dtype=dtype_a,
+        prompts_file=prompts_file,
+        use_real_prompts=use_real_prompts,
+    )
+    layers_a = (
+        list(layer_names)
+        if layer_names is not None
+        else discover_layers(model_a, max_layers=max_layers)
+    )
+    map_a = [(name, name) for name in layers_a]
+    chunk_size = min(4096, int(lm_head_a.shape[0])) if lm_head_a is not None else 4096
+    cfg = _make_diff_config(
+        spec_a,
+        spec_b,
+        resolved_engine=resolved_engine,
+        probes=probes,
+        seed=seed,
+        damping_eps=damping_eps,
+        baselines=baselines,
+        seq_len=seq_len,
+        chunk_size=chunk_size,
+        study_id=study_id,
+        title=title,
+        description=description,
+    )
+    geo_a = _extract_single_adapter_geometry(
+        model_a,
+        spec_a,
+        map_a,
+        calibration,
+        cfg,
+        lm_head=lm_head_a,
+        lm_head_bias=lm_head_bias_a,
+        apply_final_norm=apply_final_norm,
+    )
+    if cache_paths is not None:
+        npz_path, _meta_path, inputs_path = cache_paths
+        save_extracted_geometry(geo_a, npz_path)
+        _save_cached_inputs(
+            inputs_path,
+            calibration.inputs,
+            calibration.sample_prefixes,
+            calibration.prefix_embeds,
+            modality=calibration.modality,
+            chart_extra=calibration.chart_extra,
+        )
+    del lm_head_a, lm_head_bias_a, model_a
+    _release_model_memory()
+
+    model_b = _invoke_model_loader(loader, spec_b, task=task_hint).eval()
+    lm_head_b = extract_lm_head_weight(model_b)
+    lm_head_bias_b = extract_lm_head_bias(model_b)
+    if resolved_engine == "statistical" and lm_head_b is None:
+        msg = "engine='statistical' requires both models to expose an lm_head unembedding weight."
+        raise ValueError(msg)
+    canonical_layers, map_a_aligned, map_b = _align_layers_from_a(
+        layers_a, model_b, layer_names, max_layers
+    )
+    if map_a_aligned != map_a:
+        geo_a = ExtractedGeometry(
+            device=geo_a.device,
+            dtype=geo_a.dtype,
+            chart_fingerprint=geo_a.chart_fingerprint,
+            pullbacks={canon: geo_a.pullbacks[src] for canon, src in map_a_aligned},
+            activations={
+                canon: geo_a.activations[src]
+                for canon, src in map_a_aligned
+                if src in geo_a.activations
+            },
+            ad_backends={canon: geo_a.ad_backends[src] for canon, src in map_a_aligned},
+            model_id=geo_a.model_id,
+            model_revision=geo_a.model_revision,
+        )
+    _ = canonical_layers
+    geo_b = _extract_single_adapter_geometry(
+        model_b,
+        spec_b,
+        map_b,
+        calibration,
+        cfg,
+        lm_head=lm_head_b,
+        lm_head_bias=lm_head_bias_b,
+        apply_final_norm=apply_final_norm,
+    )
+    del lm_head_b, lm_head_bias_b, model_b
+    _release_model_memory()
+    return compare_extracted_geometries(geo_a, geo_b, config=cfg)
+
+
 def diff_hf_models(  # noqa: PLR0913
     spec_a: HFModelSpec,
     spec_b: HFModelSpec,
@@ -868,31 +1482,72 @@ def diff_hf_models(  # noqa: PLR0913
     title: str | None = None,
     description: str = "",
     apply_final_norm: bool = True,
+    sequential: bool = False,
+    prompts_file: Path | str | None = None,
+    cache_model_a: Path | str | None = None,
     model_loader: Callable[..., nn.Module] | None = None,
 ) -> DiffReport:
     """Load two Hugging Face models and compute a Schema v1.0 intrinsic geometry DiffReport."""
-    if samples < 2:  # noqa: PLR2004
-        msg = f"samples must be >= 2, got {samples}."
-        raise ValueError(msg)
-    if probes < 1:
-        msg = f"probes must be >= 1, got {probes}."
-        raise ValueError(msg)
-    if seq_len < 1:
-        msg = f"seq_len must be >= 1, got {seq_len}."
-        raise ValueError(msg)
-    if damping_eps <= 0.0:
-        msg = f"damping_eps must be > 0, got {damping_eps}."
-        raise ValueError(msg)
-
+    _validate_diff_hf_args(samples, probes, seq_len, damping_eps)
     loader = load_hf_model if model_loader is None else model_loader
     if model_loader is not None:
         _validate_hf_policy(spec_a)
         _validate_hf_policy(spec_b)
 
     task_hint: TaskMode = "causal-lm" if engine == "statistical" else "auto"
+    use_real_prompts = model_loader is None
+    cache_paths = _cache_file_paths(Path(cache_model_a)) if cache_model_a is not None else None
+    if cache_paths is not None and cache_paths[0].is_file() and cache_paths[1].is_file():
+        return _run_hf_diff_cached_a(
+            spec_a,
+            spec_b,
+            npz_path=cache_paths[0],
+            inputs_path=cache_paths[2],
+            loader=loader,
+            task_hint=task_hint,
+            engine=engine,
+            layer_names=layer_names,
+            max_layers=max_layers,
+            probes=probes,
+            samples=samples,
+            seq_len=seq_len,
+            seed=seed,
+            damping_eps=damping_eps,
+            baselines=baselines,
+            study_id=study_id,
+            title=title,
+            description=description,
+            apply_final_norm=apply_final_norm,
+            prompts_file=prompts_file,
+            use_real_prompts=use_real_prompts,
+        )
+
+    if sequential:
+        return _run_hf_diff_sequential(
+            spec_a,
+            spec_b,
+            loader=loader,
+            task_hint=task_hint,
+            engine=engine,
+            layer_names=layer_names,
+            max_layers=max_layers,
+            probes=probes,
+            samples=samples,
+            seq_len=seq_len,
+            seed=seed,
+            damping_eps=damping_eps,
+            baselines=baselines,
+            study_id=study_id,
+            title=title,
+            description=description,
+            apply_final_norm=apply_final_norm,
+            prompts_file=prompts_file,
+            use_real_prompts=use_real_prompts,
+            cache_paths=cache_paths,
+        )
+
     model_a = _invoke_model_loader(loader, spec_a, task=task_hint).eval()
     model_b = _invoke_model_loader(loader, spec_b, task=task_hint).eval()
-
     lm_head_a = extract_lm_head_weight(model_a)
     lm_head_b = extract_lm_head_weight(model_b)
     lm_head_bias_a = extract_lm_head_bias(model_a)
@@ -903,91 +1558,83 @@ def diff_hf_models(  # noqa: PLR0913
     modality: Modality = (
         "vision"
         if (resolved_engine == "continuous" and is_vision_pair)
-        else (
-            "causal-lm"
-            if resolved_engine == "statistical" or _is_causal_lm_model(model_a, lm_head_a)
-            else "vision"
-        )
+        else _infer_modality(model_a, resolved_engine, lm_head_a)
     )
     device, dtype = _infer_model_device_dtype(model_a)
-    inputs, prefix_embeds = _build_calibration_inputs(
-        model_a,
-        model_b,
-        modality=modality,
-        lm_head_a=lm_head_a,
-        lm_head_b=lm_head_b,
-        samples=samples,
-        seq_len=seq_len,
-        seed=seed,
-        device=device,
-        dtype=dtype,
+    if modality == "causal-lm" and (prompts_file is not None or use_real_prompts):
+        inputs, sample_prefixes, chart_extra = _build_prompt_calibration_inputs(
+            model_a,
+            spec_a,
+            prompts_file=prompts_file,
+            samples=samples,
+            seq_len=seq_len,
+            device=device,
+            dtype=dtype,
+        )
+        calibration = _CalibrationBundle(inputs, None, sample_prefixes, modality, chart_extra)
+    else:
+        inputs, prefix_embeds = _build_calibration_inputs(
+            model_a,
+            model_b,
+            modality=modality,
+            lm_head_a=lm_head_a,
+            lm_head_b=lm_head_b,
+            samples=samples,
+            seq_len=seq_len,
+            seed=seed,
+            device=device,
+            dtype=dtype,
+        )
+        calibration = _CalibrationBundle(inputs, prefix_embeds, None, modality, None)
+
+    _, map_a, map_b = _align_layers(model_a, model_b, layer_names, max_layers)
+    chunk_size = (
+        min(4096, int(lm_head_a.shape[0]))
+        if (resolved_engine == "statistical" and lm_head_a is not None)
+        else 4096
     )
-
-    canonical_layers, map_a, map_b = _align_layers(model_a, model_b, layer_names, max_layers)
-    reduce_last = resolved_engine == "statistical"
-    use_final_norm = apply_final_norm and resolved_engine == "statistical"
-    final_norm_a = _resolve_final_norm(model_a) if use_final_norm else None
-    final_norm_b = _resolve_final_norm(model_b) if use_final_norm else None
-    adapter_a = _HFContinuousAdapter(
-        model_a,
-        layer_map=map_a,
-        modality=modality,
-        reduce_last_token=reduce_last,
-        prefix_embeds=prefix_embeds,
-        apply_final_norm=use_final_norm,
-        final_norm=final_norm_a,
-    )
-    adapter_b = _HFContinuousAdapter(
-        model_b,
-        layer_map=map_b,
-        modality=modality,
-        reduce_last_token=reduce_last,
-        prefix_embeds=prefix_embeds,
-        apply_final_norm=use_final_norm,
-        final_norm=final_norm_b,
-    )
-
-    is_quant_a = spec_a.quantize_nf4 or _has_quantized_modules(model_a)
-    is_quant_b = spec_b.quantize_nf4 or _has_quantized_modules(model_b)
-
-    chunk_size = 4096
-    if resolved_engine == "statistical" and lm_head_a is not None:
-        chunk_size = min(4096, int(lm_head_a.shape[0]))
-        lm_head_a = lm_head_a.to(device=device, dtype=dtype)
-        if lm_head_b is not None:
-            lm_head_b = lm_head_b.to(device=device, dtype=dtype)
-        if lm_head_bias_a is not None:
-            lm_head_bias_a = lm_head_bias_a.to(device=device, dtype=dtype)
-        if lm_head_bias_b is not None:
-            lm_head_bias_b = lm_head_bias_b.to(device=device, dtype=dtype)
-
-    cfg = DiffConfig(
-        engine=resolved_engine,
+    cfg = _make_diff_config(
+        spec_a,
+        spec_b,
+        resolved_engine=resolved_engine,
         probes=probes,
         seed=seed,
         damping_eps=damping_eps,
         baselines=baselines,
         seq_len=seq_len,
         chunk_size=chunk_size,
-        study_id=study_id or _default_study_id(spec_a, spec_b),
-        title=title or f"{_format_model_id(spec_a)} vs. {_format_model_id(spec_b)}",
+        study_id=study_id,
+        title=title,
         description=description,
-        model_a_id=_format_model_id(spec_a),
-        model_a_revision=spec_a.revision,
-        model_b_id=_format_model_id(spec_b),
-        model_b_revision=spec_b.revision,
     )
-
-    return diff_modules(
-        adapter_a,
-        adapter_b,
-        inputs,
-        layer_names=canonical_layers,
-        config=cfg,
-        lm_head_a=lm_head_a if resolved_engine == "statistical" else None,
-        lm_head_b=lm_head_b if resolved_engine == "statistical" else None,
-        lm_head_bias_a=lm_head_bias_a if resolved_engine == "statistical" else None,
-        lm_head_bias_b=lm_head_bias_b if resolved_engine == "statistical" else None,
-        is_quantized_a=is_quant_a,
-        is_quantized_b=is_quant_b,
+    geo_a = _extract_single_adapter_geometry(
+        model_a,
+        spec_a,
+        map_a,
+        calibration,
+        cfg,
+        lm_head=lm_head_a,
+        lm_head_bias=lm_head_bias_a,
+        apply_final_norm=apply_final_norm,
     )
+    if cache_paths is not None:
+        save_extracted_geometry(geo_a, cache_paths[0])
+        _save_cached_inputs(
+            cache_paths[2],
+            calibration.inputs,
+            calibration.sample_prefixes,
+            calibration.prefix_embeds,
+            modality=calibration.modality,
+            chart_extra=calibration.chart_extra,
+        )
+    geo_b = _extract_single_adapter_geometry(
+        model_b,
+        spec_b,
+        map_b,
+        calibration,
+        cfg,
+        lm_head=lm_head_b,
+        lm_head_bias=lm_head_bias_b,
+        apply_final_norm=apply_final_norm,
+    )
+    return compare_extracted_geometries(geo_a, geo_b, config=cfg)
