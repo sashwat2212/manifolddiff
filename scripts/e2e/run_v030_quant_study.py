@@ -94,6 +94,7 @@ _DRY_VOCAB: Final[int] = 64
 _SMOKE_LIMIT: Final[int] = 8
 _SMOKE_SUBPROC_TIMEOUT_S: Final[float] = 300.0
 _FD_SWEEP_MULTIPLIERS: Final[tuple[float, ...]] = (4.0, 6.0, 8.0)
+_FD_SWEEP_PREFIX_LEN: Final[int] = 15
 _HF_REPO_ID_RE: Final[re.Pattern[str]] = re.compile(
     r"^[A-Za-z0-9][A-Za-z0-9._-]*(?:/[A-Za-z0-9][A-Za-z0-9._-]*)?$"
 )
@@ -663,7 +664,7 @@ def resolve_lm_eval_backend_and_args(
         return (
             "hf",
             (
-                f"pretrained={spec.repo_or_path},dtype=bfloat16,"
+                f"pretrained={spec.repo_or_path},dtype={compute_dtype},"
                 "load_in_4bit=True,bnb_4bit_quant_type=nf4,"
                 f"bnb_4bit_use_double_quant=True,bnb_4bit_compute_dtype={compute_dtype}"
             ),
@@ -800,9 +801,84 @@ def _extract_module_by_name(model: nn.Module, layer_name: str) -> nn.Module:
     return named[layer_name]
 
 
+def _build_fd_sweep_inputs(  # noqa: PLR0913
+    model: nn.Module,
+    *,
+    d_model: int,
+    device: torch.device,
+    model_dtype: torch.dtype,
+    gen: torch.Generator,
+    prefix_len: int = _FD_SWEEP_PREFIX_LEN,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Build deterministic embedding-scale prefix and target token for FD ULP calibration."""
+    getter = getattr(model, "get_input_embeddings", None)
+    if callable(getter):
+        try:
+            emb = getter()
+        except NotImplementedError:
+            emb = None
+        weight = getattr(emb, "weight", None)
+        if (
+            isinstance(emb, nn.Module)
+            and isinstance(weight, torch.Tensor)
+            and weight.device.type != "meta"
+            and weight.is_floating_point()
+            and weight.ndim == 2  # noqa: PLR2004
+            and int(weight.shape[0]) > 0
+            and int(weight.shape[1]) == d_model
+        ):
+            vocab_size = int(weight.shape[0])
+            total_len = prefix_len + 1
+            token_ids = torch.tensor(
+                [[(idx * 131 + 101) % vocab_size for idx in range(total_len)]],
+                device=weight.device,
+                dtype=torch.long,
+            )
+            with torch.no_grad():
+                embeds: object = emb(token_ids)
+            if (
+                isinstance(embeds, torch.Tensor)
+                and embeds.ndim == 3  # noqa: PLR2004
+                and int(embeds.shape[1]) == total_len
+                and int(embeds.shape[2]) == d_model
+            ):
+                prefix_embeds = embeds[:, :-1, :].detach().to(device=device, dtype=model_dtype)
+                x_input = embeds[:, -1, :].detach().to(device=device, dtype=model_dtype)
+                x_rms = float(x_input.to(torch.float32).pow(2).mean().sqrt().item())
+                if (
+                    bool(torch.isfinite(prefix_embeds).all().item())
+                    and bool(torch.isfinite(x_input).all().item())
+                    and math.isfinite(x_rms)
+                    and x_rms > 0.0
+                ):
+                    return prefix_embeds, x_input
+
+    scale = 1.0 / math.sqrt(float(d_model))
+    prefix_embeds = (
+        torch.randn(
+            (1, prefix_len, d_model),
+            device=device,
+            generator=gen,
+            dtype=torch.float32,
+        )
+        * scale
+    ).to(dtype=model_dtype)
+    x_input = (
+        torch.randn(
+            (1, d_model),
+            device=device,
+            generator=gen,
+            dtype=torch.float32,
+        )
+        * scale
+    ).to(dtype=model_dtype)
+    return prefix_embeds, x_input
+
+
 def _sweep_layer_fd_multipliers(  # noqa: PLR0913
     model: nn.Module,
     layer_name: str,
+    prefix_embeds: torch.Tensor,
     x_input: torch.Tensor,
     basis: torch.Tensor,
     *,
@@ -822,9 +898,13 @@ def _sweep_layer_fd_multipliers(  # noqa: PLR0913
 
     def _layer_fn(inp: torch.Tensor) -> torch.Tensor:
         captured.clear()
+        last_tok = inp.to(dtype=model_dtype).unsqueeze(1)
+        prefix = prefix_embeds.detach().to(device=last_tok.device, dtype=model_dtype)
+        prefix = prefix.expand(int(last_tok.shape[0]), -1, -1)
+        embeds = torch.cat((prefix, last_tok), dim=1)
         handle = target_mod.register_forward_hook(_hook)
         try:
-            model(inputs_embeds=inp.to(dtype=model_dtype).unsqueeze(1), use_cache=False)
+            model(inputs_embeds=embeds, use_cache=False)
         finally:
             handle.remove()
         if not captured:
@@ -895,7 +975,13 @@ def run_fd_ulp_sweep(model: nn.Module | None = None) -> dict[str, object]:
         d_model = int(getattr(cfg_obj, "hidden_size", 3584))
         probes = 4
         gen = torch.Generator(device=device).manual_seed(0)
-        x_input = torch.randn((1, d_model), device=device, generator=gen, dtype=model_dtype)
+        prefix_embeds, x_input = _build_fd_sweep_inputs(
+            target_model,
+            d_model=d_model,
+            device=device,
+            model_dtype=model_dtype,
+            gen=gen,
+        )
         raw_basis = torch.randn(
             (d_model, probes), device=device, generator=gen, dtype=torch.float32
         )
@@ -907,6 +993,7 @@ def run_fd_ulp_sweep(model: nn.Module | None = None) -> dict[str, object]:
             layer_errs = _sweep_layer_fd_multipliers(
                 target_model,
                 layer_name,
+                prefix_embeds,
                 x_input,
                 basis,
                 model_dtype=model_dtype,

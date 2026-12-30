@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import inspect
 import json
 import logging
 import math
@@ -157,16 +158,32 @@ def _chunked_nll_sum_fp64(
     return total_nll, valid_count
 
 
+def _model_accepts_use_cache(model: nn.Module) -> bool:
+    """Return True if ``model.forward`` accepts a ``use_cache`` keyword argument."""
+    try:
+        params = inspect.signature(model.forward).parameters
+    except (TypeError, ValueError):
+        return False
+    return "use_cache" in params or any(
+        param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values()
+    )
+
+
 def _evaluate_window_nll(
     model: nn.Module,
     window_ids: torch.Tensor,
     *,
     trg_len: int,
+    accepts_use_cache: bool,
 ) -> tuple[float, int]:
     target_ids = window_ids.clone()
     if trg_len < int(target_ids.shape[1]):
         target_ids[:, :-trg_len] = _IGNORE_INDEX
-    outputs = model(input_ids=window_ids)
+    outputs = (
+        model(input_ids=window_ids, use_cache=False)
+        if accepts_use_cache
+        else model(input_ids=window_ids)
+    )
     raw_logits = getattr(outputs, "logits", outputs)
     if not isinstance(raw_logits, torch.Tensor):
         msg = f"Model forward output did not expose logits Tensor: {type(raw_logits)!r}."
@@ -199,6 +216,7 @@ def compute_wikitext2_ppl(  # noqa: PLR0913
         raise ValueError(msg)
 
     target_device = _infer_model_device(model, device)
+    accepts_use_cache = _model_accepts_use_cache(model)
     model.eval()
     nll_sum = 0.0
     total_tokens = 0
@@ -211,7 +229,12 @@ def compute_wikitext2_ppl(  # noqa: PLR0913
             if trg_len <= 0:
                 break
             window_ids = input_ids[:, begin_loc:end_loc].to(device=target_device)
-            chunk_nll, chunk_tokens = _evaluate_window_nll(model, window_ids, trg_len=trg_len)
+            chunk_nll, chunk_tokens = _evaluate_window_nll(
+                model,
+                window_ids,
+                trg_len=trg_len,
+                accepts_use_cache=accepts_use_cache,
+            )
             nll_sum += chunk_nll
             total_tokens += chunk_tokens
             prev_end_loc = end_loc

@@ -6,6 +6,7 @@ import hashlib
 import http.server
 import importlib
 import json
+import math
 import os
 import signal
 import threading
@@ -17,7 +18,9 @@ from typing import TYPE_CHECKING, cast
 import pytest
 import torch
 from torch import nn
+from torch.nn import functional as F  # noqa: N812
 
+from manifolddiff.hf_adapter import HFModelSpec
 from manifolddiff.io.parquet_io import read_report_parquet
 from manifolddiff.io.schema import AtlasManifest
 from scripts.e2e.benchmark_triton import main as benchmark_main
@@ -72,8 +75,6 @@ from scripts.e2e.run_v030_quant_study import main as v030_main
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
-
-    from manifolddiff.hf_adapter import HFModelSpec
 
 type MockServerFactory = Callable[[list[int]], tuple[str, _MockE2EServerState]]
 
@@ -791,6 +792,31 @@ def test_compute_wikitext2_ppl_float64_sliding_window() -> None:
     )
     assert ppl_windowed_f64 == pytest.approx(expected_ppl_f64, rel=1e-12, abs=1e-12)
 
+    # Models accepting use_cache must receive use_cache=False on every sliding window.
+    use_cache_flags: list[bool] = []
+
+    class _CacheAwareCausalLM(nn.Module):
+        def __init__(self, inner: _TinyCausalLM) -> None:
+            super().__init__()
+            self.inner = inner
+
+        def forward(self, input_ids: torch.Tensor, *, use_cache: bool = True) -> SimpleNamespace:
+            use_cache_flags.append(use_cache)
+            return cast("SimpleNamespace", self.inner(input_ids=input_ids))
+
+    cache_model = _CacheAwareCausalLM(model_f64).eval()
+    ppl_cached_off = compute_wikitext2_ppl(
+        cache_model,
+        tokenizer,
+        max_length=10,
+        stride=4,
+        texts=sample_texts,
+        device="cpu",
+    )
+    assert ppl_cached_off == pytest.approx(ppl_windowed_f64, rel=1e-12, abs=1e-12)
+    assert len(use_cache_flags) >= 2
+    assert all(flag is False for flag in use_cache_flags)
+
 
 def test_run_lm_eval_uses_scrubbed_env_and_parses_results(
     tmp_path: Path,
@@ -1316,9 +1342,19 @@ def test_resolve_lm_eval_backend_and_args_per_quant_format() -> None:
     nf4_backend, nf4_args = resolve_lm_eval_backend_and_args(by_id["qwen7b-bf16-vs-nf4"].model_b)
     assert nf4_backend == "hf"
     assert nf4_args == (
-        "pretrained=Qwen/Qwen2.5-7B-Instruct,dtype=bfloat16,"
+        "pretrained=Qwen/Qwen2.5-7B-Instruct,dtype=float32,"
         "load_in_4bit=True,bnb_4bit_quant_type=nf4,"
         "bnb_4bit_use_double_quant=True,bnb_4bit_compute_dtype=float32"
+    )
+
+    nf4_auto_backend, nf4_auto_args = resolve_lm_eval_backend_and_args(
+        HFModelSpec(repo_or_path=QWEN7B_INSTRUCT_ID, quantize_nf4=True, dtype="auto")
+    )
+    assert nf4_auto_backend == "hf"
+    assert nf4_auto_args == (
+        "pretrained=Qwen/Qwen2.5-7B-Instruct,dtype=bfloat16,"
+        "load_in_4bit=True,bnb_4bit_quant_type=nf4,"
+        "bnb_4bit_use_double_quant=True,bnb_4bit_compute_dtype=bfloat16"
     )
 
     gguf_backend, gguf_args = resolve_lm_eval_backend_and_args(
@@ -1687,7 +1723,8 @@ def test_runtime_watchdog_sigterm_raises_preemption_and_finally_terminates(
 def test_smoke_check_fd_ulp_sweep_runs_on_loaded_qwen_model(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    fake_qwen_bf16 = _LiveFakeQwen(d_model=64, vocab=48, seed=3).to(torch.bfloat16).eval()
+    # _LiveFakeQwen's 0.25-std / 0.3*tanh residual block is calibrated for its default d_model=12.
+    fake_qwen_bf16 = _LiveFakeQwen(vocab=48, seed=3).to(torch.bfloat16).eval()
     direct_res = run_fd_ulp_sweep(fake_qwen_bf16)
     assert direct_res["name"] == "fd_ulp_sweep"
     assert direct_res["status"] == "pass"
@@ -1702,7 +1739,7 @@ def test_smoke_check_fd_ulp_sweep_runs_on_loaded_qwen_model(
     def _fake_load(spec: HFModelSpec, *, task: str = "causal-lm") -> nn.Module:
         assert task == "causal-lm"
         loaded_specs.append(spec)
-        return _LiveFakeQwen(d_model=64, vocab=48, seed=5).to(torch.bfloat16).eval()
+        return _LiveFakeQwen(vocab=48, seed=5).to(torch.bfloat16).eval()
 
     monkeypatch.setattr("scripts.e2e.run_v030_quant_study.load_hf_model", _fake_load)
     loaded_res = run_fd_ulp_sweep()
@@ -2055,3 +2092,126 @@ def test_v030_live_resume_rejects_dry_run_artifacts_and_restores_missing_anchor(
     t2_eval = json.loads((track2_out / "evals" / f"{track2_id}.json").read_text(encoding="utf-8"))
     assert t2_eval["vram_gb"] == 0.0
     assert t2_eval["dry_run"] is False
+
+
+class _TinyRMSNorm(nn.Module):
+    def __init__(self, d_model: int, eps: float = 1e-6) -> None:
+        super().__init__()
+        self.weight = nn.Parameter(torch.ones(d_model))
+        self.eps = eps
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        inv_rms = torch.rsqrt(x.pow(2).mean(dim=-1, keepdim=True) + self.eps)
+        return x * inv_rms * self.weight
+
+
+class _TinyCausalAttnBlock(nn.Module):
+    def __init__(self, d_model: int, n_heads: int, seed: int) -> None:
+        super().__init__()
+        gen = torch.Generator().manual_seed(seed)
+        self.n_heads = n_heads
+        self.head_dim = d_model // n_heads
+        self.norm = _TinyRMSNorm(d_model)
+        self.q_proj = nn.Linear(d_model, d_model, bias=False)
+        self.k_proj = nn.Linear(d_model, d_model, bias=False)
+        self.v_proj = nn.Linear(d_model, d_model, bias=False)
+        self.o_proj = nn.Linear(d_model, d_model, bias=False)
+        init_std = 0.05
+        with torch.no_grad():
+            for proj in (self.q_proj, self.k_proj, self.v_proj, self.o_proj):
+                proj.weight.normal_(0.0, init_std, generator=gen)
+
+    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, None]:
+        bsz, seq_len, d_model = x.shape
+        h = self.norm(x)
+        q = self.q_proj(h).view(bsz, seq_len, self.n_heads, self.head_dim).transpose(1, 2)
+        k = self.k_proj(h).view(bsz, seq_len, self.n_heads, self.head_dim).transpose(1, 2)
+        v = self.v_proj(h).view(bsz, seq_len, self.n_heads, self.head_dim).transpose(1, 2)
+        attn = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+        out = self.o_proj(attn.transpose(1, 2).contiguous().view(bsz, seq_len, d_model))
+        return (x + out, None)
+
+
+class _TinyAttnQwen(nn.Module):
+    def __init__(
+        self,
+        *,
+        d_model: int = 64,
+        n_heads: int = 4,
+        vocab_size: int = 256,
+        with_input_embeddings: bool,
+    ) -> None:
+        super().__init__()
+        self.config = SimpleNamespace(hidden_size=d_model, vocab_size=vocab_size)
+        self.model = nn.Module()
+        self.model.layers = nn.ModuleList(
+            [_TinyCausalAttnBlock(d_model, n_heads, seed=10 + i) for i in range(2)]
+        )
+        self._embed: nn.Embedding | None = None
+        if with_input_embeddings:
+            emb = nn.Embedding(vocab_size, d_model)
+            gen = torch.Generator().manual_seed(99)
+            with torch.no_grad():
+                emb.weight.normal_(0.0, 1.0 / math.sqrt(float(d_model)), generator=gen)
+            self._embed = emb
+            self.model.embed_tokens = emb
+        self.seen_seq_lens: list[int] = []
+        self.seen_target_rms: list[float] = []
+        self.seen_prefix_rms: list[float] = []
+        self.seen_prefixes: list[torch.Tensor] = []
+        self.seen_targets: list[torch.Tensor] = []
+
+    def get_input_embeddings(self) -> nn.Module:
+        if self._embed is None:
+            raise NotImplementedError
+        return self._embed
+
+    def forward(
+        self,
+        inputs_embeds: torch.Tensor,
+        *,
+        use_cache: bool = False,
+    ) -> SimpleNamespace:
+        _ = use_cache
+        assert inputs_embeds.ndim == 3
+        self.seen_seq_lens.append(int(inputs_embeds.shape[1]))
+        primal, _ = cast(
+            "tuple[torch.Tensor, torch.Tensor | None]",
+            getattr(torch.autograd.forward_ad, "unpack_dual")(inputs_embeds),  # noqa: B009
+        )
+        primal_f32 = primal.detach().to(torch.float32)
+        prefix = primal_f32[:, :-1, :]
+        target = primal_f32[:, -1, :]
+        self.seen_prefix_rms.append(float(prefix.pow(2).mean().sqrt().item()))
+        self.seen_target_rms.append(float(target.pow(2).mean().sqrt().item()))
+        self.seen_prefixes.append(prefix.clone())
+        self.seen_targets.append(target.clone())
+        h = inputs_embeds
+        for layer in cast("nn.ModuleList", self.model.layers):
+            out = cast("tuple[torch.Tensor, None]", layer(h))
+            h = out[0]
+        return SimpleNamespace(last_hidden_state=h)
+
+
+def test_fd_ulp_sweep_uses_causal_prefix_and_embedding_scale_rms() -> None:
+    for with_emb in (False, True):
+        attn_model = (
+            _TinyAttnQwen(d_model=64, n_heads=4, with_input_embeddings=with_emb)
+            .to(torch.bfloat16)
+            .eval()
+        )
+        res = run_fd_ulp_sweep(attn_model)
+        assert res["name"] == "fd_ulp_sweep"
+        assert res["status"] == "pass", f"Unexpected fail (with_emb={with_emb}): {res}"
+        assert attn_model.seen_seq_lens, "Expected at least one forward pass."
+        assert all(seq_len >= 16 for seq_len in attn_model.seen_seq_lens)
+        # First recorded call is the unperturbed primal input under exact_dual_jvp.
+        assert 0.0 < attn_model.seen_target_rms[0] < 0.25
+        assert 0.0 < attn_model.seen_prefix_rms[0] < 0.25
+        # Prefix remains identical across all dual-JVP and central-FD probes, while target varies.
+        assert all(
+            torch.equal(attn_model.seen_prefixes[0], pref) for pref in attn_model.seen_prefixes
+        )
+        assert any(
+            not torch.equal(attn_model.seen_targets[0], tgt) for tgt in attn_model.seen_targets
+        )
