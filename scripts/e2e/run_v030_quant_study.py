@@ -52,6 +52,7 @@ from scripts.e2e.eval_downstream import (
     DEFAULT_EVAL_BIN,
     compute_wikitext2_ppl,
     measure_cuda_vram_gb,
+    model_accepts_use_cache,
     run_lm_eval,
     write_eval_record,
 )
@@ -801,6 +802,26 @@ def _extract_module_by_name(model: nn.Module, layer_name: str) -> nn.Module:
     return named[layer_name]
 
 
+def _infer_fd_sweep_hidden_size(model: nn.Module) -> int:
+    cfg_obj = getattr(model, "config", None)
+    raw_hidden = getattr(cfg_obj, "hidden_size", None)
+    if isinstance(raw_hidden, int) and not isinstance(raw_hidden, bool) and raw_hidden > 0:
+        return raw_hidden
+    getter = getattr(model, "get_input_embeddings", None)
+    if callable(getter):
+        try:
+            emb = getter()
+        except NotImplementedError:
+            emb = None
+        weight = getattr(emb, "weight", None)
+        if isinstance(weight, torch.Tensor) and weight.ndim == 2 and int(weight.shape[1]) > 0:  # noqa: PLR2004
+            return int(weight.shape[1])
+    for mod in model.modules():
+        if isinstance(mod, nn.Linear) and int(mod.in_features) > 0:
+            return int(mod.in_features)
+    return 3584
+
+
 def _build_fd_sweep_inputs(  # noqa: PLR0913
     model: nn.Module,
     *,
@@ -829,13 +850,20 @@ def _build_fd_sweep_inputs(  # noqa: PLR0913
         ):
             vocab_size = int(weight.shape[0])
             total_len = prefix_len + 1
+            stride = 131
+            while vocab_size > 1 and math.gcd(stride, vocab_size) != 1:
+                stride += 2
+            offset = 101 % vocab_size
             token_ids = torch.tensor(
-                [[(idx * 131 + 101) % vocab_size for idx in range(total_len)]],
+                [[(idx * stride + offset) % vocab_size for idx in range(total_len)]],
                 device=weight.device,
                 dtype=torch.long,
             )
-            with torch.no_grad():
-                embeds: object = emb(token_ids)
+            try:
+                with torch.no_grad():
+                    embeds: object = emb(token_ids)
+            except (RuntimeError, ValueError, TypeError):
+                embeds = None
             if (
                 isinstance(embeds, torch.Tensor)
                 and embeds.ndim == 3  # noqa: PLR2004
@@ -844,10 +872,13 @@ def _build_fd_sweep_inputs(  # noqa: PLR0913
             ):
                 prefix_embeds = embeds[:, :-1, :].detach().to(device=device, dtype=model_dtype)
                 x_input = embeds[:, -1, :].detach().to(device=device, dtype=model_dtype)
+                prefix_rms = float(prefix_embeds.to(torch.float32).pow(2).mean().sqrt().item())
                 x_rms = float(x_input.to(torch.float32).pow(2).mean().sqrt().item())
                 if (
                     bool(torch.isfinite(prefix_embeds).all().item())
                     and bool(torch.isfinite(x_input).all().item())
+                    and math.isfinite(prefix_rms)
+                    and prefix_rms > 0.0
                     and math.isfinite(x_rms)
                     and x_rms > 0.0
                 ):
@@ -885,6 +916,7 @@ def _sweep_layer_fd_multipliers(  # noqa: PLR0913
     model_dtype: torch.dtype,
     d_model: int,
     probes: int,
+    accepts_use_cache: bool,
 ) -> dict[str, float]:
     target_mod = _extract_module_by_name(model, layer_name)
     captured: list[torch.Tensor] = []
@@ -904,7 +936,10 @@ def _sweep_layer_fd_multipliers(  # noqa: PLR0913
         embeds = torch.cat((prefix, last_tok), dim=1)
         handle = target_mod.register_forward_hook(_hook)
         try:
-            model(inputs_embeds=embeds, use_cache=False)
+            if accepts_use_cache:
+                model(inputs_embeds=embeds, use_cache=False)
+            else:
+                model(inputs_embeds=embeds)
         finally:
             handle.remove()
         if not captured:
@@ -963,7 +998,11 @@ def run_fd_ulp_sweep(model: nn.Module | None = None) -> dict[str, object]:
         target_model.eval()
         sample_layers = discover_layers(target_model, max_layers=2)
         first_float_param = next(
-            (param for param in target_model.parameters() if param.is_floating_point()),
+            (
+                param
+                for param in target_model.parameters()
+                if param.is_floating_point() and param.device.type != "meta"
+            ),
             None,
         )
         if first_float_param is None:
@@ -971,8 +1010,8 @@ def run_fd_ulp_sweep(model: nn.Module | None = None) -> dict[str, object]:
             raise ValueError(msg)
         device = first_float_param.device
         model_dtype = first_float_param.dtype
-        cfg_obj = getattr(target_model, "config", None)
-        d_model = int(getattr(cfg_obj, "hidden_size", 3584))
+        d_model = _infer_fd_sweep_hidden_size(target_model)
+        accepts_use_cache = model_accepts_use_cache(target_model)
         probes = 4
         gen = torch.Generator(device=device).manual_seed(0)
         prefix_embeds, x_input = _build_fd_sweep_inputs(
@@ -999,6 +1038,7 @@ def run_fd_ulp_sweep(model: nn.Module | None = None) -> dict[str, object]:
                 model_dtype=model_dtype,
                 d_model=d_model,
                 probes=probes,
+                accepts_use_cache=accepts_use_cache,
             )
             per_layer[layer_name] = layer_errs
             for key, err in layer_errs.items():

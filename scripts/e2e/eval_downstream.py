@@ -18,12 +18,11 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Final, cast
 
 import torch
+from torch import nn
 from torch.nn import functional as F  # noqa: N812
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
-
-    from torch import nn
 
 logger = logging.getLogger(__name__)
 
@@ -158,15 +157,28 @@ def _chunked_nll_sum_fp64(
     return total_nll, valid_count
 
 
-def _model_accepts_use_cache(model: nn.Module) -> bool:
+def model_accepts_use_cache(model: nn.Module) -> bool:
     """Return True if ``model.forward`` accepts a ``use_cache`` keyword argument."""
+    target: nn.Module = model
+    get_base = getattr(model, "get_base_model", None)
+    if callable(get_base):
+        try:
+            base_candidate = get_base()
+        except Exception:  # noqa: BLE001
+            base_candidate = None
+        if isinstance(base_candidate, nn.Module):
+            target = base_candidate
     try:
-        params = inspect.signature(model.forward).parameters
+        params = inspect.signature(target.forward).parameters
     except (TypeError, ValueError):
         return False
-    return "use_cache" in params or any(
-        param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values()
-    )
+    use_cache_param = params.get("use_cache")
+    if use_cache_param is not None and use_cache_param.kind in (
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        inspect.Parameter.KEYWORD_ONLY,
+    ):
+        return True
+    return any(param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values())
 
 
 def _evaluate_window_nll(
@@ -216,7 +228,7 @@ def compute_wikitext2_ppl(  # noqa: PLR0913
         raise ValueError(msg)
 
     target_device = _infer_model_device(model, device)
-    accepts_use_cache = _model_accepts_use_cache(model)
+    accepts_use_cache = model_accepts_use_cache(model)
     model.eval()
     nll_sum = 0.0
     total_tokens = 0

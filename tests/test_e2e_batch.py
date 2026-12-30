@@ -44,6 +44,7 @@ from scripts.e2e.eval_downstream import (
     DEFAULT_EVAL_BIN,
     EvalScores,
     compute_wikitext2_ppl,
+    model_accepts_use_cache,
     parse_lm_eval_results,
     run_lm_eval,
     scrub_eval_env,
@@ -816,6 +817,56 @@ def test_compute_wikitext2_ppl_float64_sliding_window() -> None:
     assert ppl_cached_off == pytest.approx(ppl_windowed_f64, rel=1e-12, abs=1e-12)
     assert len(use_cache_flags) >= 2
     assert all(flag is False for flag in use_cache_flags)
+
+    class _BaseModelKwargsWrapper(nn.Module):
+        def __init__(self, inner: nn.Module) -> None:
+            super().__init__()
+            self.inner = inner
+
+        def get_base_model(self) -> nn.Module:
+            return self.inner
+
+        def forward(self, *args: object, **kwargs: object) -> object:
+            return self.inner(*args, **kwargs)
+
+    wrapped_no_cache = _BaseModelKwargsWrapper(model_f64).eval()
+    assert model_accepts_use_cache(wrapped_no_cache) is False
+    ppl_wrapped = compute_wikitext2_ppl(
+        wrapped_no_cache,
+        tokenizer,
+        max_length=10,
+        stride=4,
+        texts=sample_texts,
+        device="cpu",
+    )
+    assert ppl_wrapped == pytest.approx(ppl_windowed_f64, rel=1e-12, abs=1e-12)
+
+    class _PosOnlyUseCacheLM(nn.Module):
+        def __init__(self, inner: nn.Module) -> None:
+            super().__init__()
+            self.inner = inner
+
+        def forward(
+            self,
+            use_cache: bool = True,  # noqa: FBT001, FBT002
+            /,
+            *,
+            input_ids: torch.Tensor,
+        ) -> object:
+            _ = use_cache
+            return self.inner(input_ids=input_ids)
+
+    pos_only_model = _PosOnlyUseCacheLM(model_f64).eval()
+    assert model_accepts_use_cache(pos_only_model) is False
+    ppl_pos_only = compute_wikitext2_ppl(
+        pos_only_model,
+        tokenizer,
+        max_length=10,
+        stride=4,
+        texts=sample_texts,
+        device="cpu",
+    )
+    assert ppl_pos_only == pytest.approx(ppl_windowed_f64, rel=1e-12, abs=1e-12)
 
 
 def test_run_lm_eval_uses_scrubbed_env_and_parses_results(
@@ -2215,3 +2266,72 @@ def test_fd_ulp_sweep_uses_causal_prefix_and_embedding_scale_rms() -> None:
         assert any(
             not torch.equal(attn_model.seen_targets[0], tgt) for tgt in attn_model.seen_targets
         )
+
+
+def test_fd_ulp_sweep_handles_coprime_vocab_zero_prefix_broken_emb_and_no_use_cache() -> None:
+    # 1. vocab_size=131 (multiple of default stride 131) must still produce 16 distinct tokens.
+    model_131 = (
+        _TinyAttnQwen(d_model=64, n_heads=4, vocab_size=131, with_input_embeddings=True)
+        .to(torch.bfloat16)
+        .eval()
+    )
+    res_131 = run_fd_ulp_sweep(model_131)
+    assert res_131["status"] == "pass"
+    first_seq = torch.cat(
+        (model_131.seen_prefixes[0], model_131.seen_targets[0].unsqueeze(1)), dim=1
+    )[0]
+    seq_count = int(first_seq.shape[0])
+    assert seq_count >= 16
+    for i in range(seq_count):
+        for j in range(i + 1, seq_count):
+            assert not torch.equal(first_seq[i], first_seq[j])
+
+    # 2. Zero-initialized prefix rows (only last token non-zero) must fall back to non-zero prefix.
+    zero_pref_model = (
+        _TinyAttnQwen(d_model=64, n_heads=4, vocab_size=256, with_input_embeddings=True)
+        .to(torch.bfloat16)
+        .eval()
+    )
+    emb = cast("nn.Embedding", zero_pref_model.get_input_embeddings())
+    with torch.no_grad():
+        emb.weight.zero_()
+        emb.weight[(15 * 131 + 101) % 256].fill_(0.125)
+    res_zero = run_fd_ulp_sweep(zero_pref_model)
+    assert res_zero["status"] == "pass"
+    assert 0.0 < zero_pref_model.seen_prefix_rms[0] < 0.25
+    assert 0.0 < zero_pref_model.seen_target_rms[0] < 0.25
+
+    # 3. Broken embedding forward raising RuntimeError + config.hidden_size=None + no use_cache arg.
+    class _BrokenEmb(nn.Module):
+        def __init__(self, d_model: int) -> None:
+            super().__init__()
+            self.weight = nn.Parameter(torch.randn(128, d_model) * 0.05)
+
+        def forward(self, ids: torch.Tensor) -> torch.Tensor:
+            _ = ids
+            msg = "simulated embedding device hook failure"
+            raise RuntimeError(msg)
+
+    class _NoUseCacheAttnQwen(nn.Module):
+        def __init__(self, d_model: int = 64) -> None:
+            super().__init__()
+            self.config = SimpleNamespace(hidden_size=None)
+            self.emb = _BrokenEmb(d_model)
+            self.model = nn.Module()
+            self.model.layers = nn.ModuleList([_TinyCausalAttnBlock(d_model, 4, seed=21)])
+            self.seen_seq_lens: list[int] = []
+
+        def get_input_embeddings(self) -> nn.Module:
+            return self.emb
+
+        def forward(self, inputs_embeds: torch.Tensor) -> SimpleNamespace:
+            self.seen_seq_lens.append(int(inputs_embeds.shape[1]))
+            layers = cast("nn.ModuleList", self.model.layers)
+            out = cast("tuple[torch.Tensor, None]", layers[0](inputs_embeds))
+            return SimpleNamespace(last_hidden_state=out[0])
+
+    minimal_model = _NoUseCacheAttnQwen(d_model=64).to(torch.bfloat16).eval()
+    res_min = run_fd_ulp_sweep(minimal_model)
+    assert res_min["status"] == "pass"
+    assert minimal_model.seen_seq_lens
+    assert all(seq_len >= 16 for seq_len in minimal_model.seen_seq_lens)
