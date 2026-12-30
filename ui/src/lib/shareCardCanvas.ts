@@ -1142,15 +1142,20 @@ export async function renderLeaderboardShareCard(
       : SHARE_CARD_PALETTE.ckaNavy;
     ctx.fillText(corr.label, rect.x + 28, rect.y + 18);
 
+    ctx.textAlign = 'right';
+    ctx.font = `500 16px ${SERIF_FONT}`;
+    ctx.fillStyle = SHARE_CARD_PALETTE.inkSecondary;
+    ctx.fillText(
+      corr.sublabel,
+      rect.x + rect.w - 28,
+      rect.y + 18,
+      Math.max(240, rect.w - 420),
+    );
+    ctx.textAlign = 'left';
+
     ctx.font = `700 40px ${MONO_FONT}`;
     ctx.fillStyle = SHARE_CARD_PALETTE.ink;
-    ctx.fillText(corr.value, rect.x + 28, rect.y + 48);
-
-    ctx.textAlign = 'right';
-    ctx.font = `500 18px ${SERIF_FONT}`;
-    ctx.fillStyle = SHARE_CARD_PALETTE.inkSecondary;
-    ctx.fillText(corr.sublabel, rect.x + rect.w - 28, rect.y + 62);
-    ctx.textAlign = 'left';
+    ctx.fillText(corr.value, rect.x + 28, rect.y + 48, rect.w - 56);
   });
 
   // Ranked Editorial Table (Left)

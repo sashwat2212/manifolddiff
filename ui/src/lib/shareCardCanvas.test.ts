@@ -73,9 +73,12 @@ function installCanvasMocks(options?: { imageOutcome?: 'load' | 'error' }) {
       strokeStyles.push(mockCtx.strokeStyle);
       calls.push({ op: 'strokeRect', args: [...args, mockCtx.strokeStyle] });
     }),
-    fillText: vi.fn((text: string, x: number, y: number) => {
+    fillText: vi.fn((text: string, x: number, y: number, maxWidth?: number) => {
       drawnTexts.push(String(text));
-      calls.push({ op: 'fillText', args: [String(text), x, y] });
+      calls.push({
+        op: 'fillText',
+        args: maxWidth === undefined ? [String(text), x, y] : [String(text), x, y, maxWidth],
+      });
     }),
     measureText: vi.fn((text: string) => ({ width: String(text).length * 8 })),
     drawImage: vi.fn((...args: unknown[]) => calls.push({ op: 'drawImage', args })),
@@ -590,5 +593,19 @@ describe('Canvas2D PNG plate renderers', () => {
     );
     expect(dotArcs).toHaveLength(1);
     expect(Number(dotArcs[0]?.args[0])).toBeCloseTo(expectedPx, 1);
+
+    // Correlation sublabels must sit on the header row (above the 40px value row) with a maxWidth clamp
+    // so the lengthened "(quantization variants)" text never overlaps the correlation value.
+    const sublabelCalls = env.calls.filter(
+      (c) =>
+        c.op === 'fillText' &&
+        typeof c.args[0] === 'string' &&
+        c.args[0].includes('(quantization variants)'),
+    );
+    expect(sublabelCalls).toHaveLength(2);
+    for (const call of sublabelCalls) {
+      expect(Number(call.args[2])).toBe(LEADERBOARD_CARD_LAYOUT.correlationBar.y + 18);
+      expect(Number(call.args[3])).toBeGreaterThan(200);
+    }
   });
 });

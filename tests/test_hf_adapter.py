@@ -1793,14 +1793,19 @@ def test_load_hf_model_cuda_indexed_device_sets_device_map_auto(
             captured_kwargs.append(dict(kwargs))
             return base_lm
 
+    class _FakeBitsAndBytesConfig:
+        def __init__(self, **kwargs: object) -> None:
+            self.kwargs = kwargs
+
     fake_registry: dict[str, object] = {
         "transformers": SimpleNamespace(
             AutoConfig=_FakeAutoConfig,
             AutoModelForCausalLM=_FakeAutoModelForCausalLM,
             AutoModel=_FakeAutoModelForCausalLM,
+            BitsAndBytesConfig=_FakeBitsAndBytesConfig,
         ),
         "compressed_tensors": SimpleNamespace(__version__="0.8.0"),
-        "gptqmodel": SimpleNamespace(__version__="2.0.0"),
+        "bitsandbytes": SimpleNamespace(__version__="0.45.0"),
     }
 
     def _fake_import(name: str, package: str | None = None) -> object:
@@ -1826,11 +1831,23 @@ def test_load_hf_model_cuda_indexed_device_sets_device_map_auto(
     load_hf_model(spec_ct, task="causal-lm", device="cuda:0")
     assert captured_kwargs[-1]["device_map"] == "auto"
 
-    # 2. gptq path (_set_default_device_map) with explicit device="cuda:0"
+    load_hf_model(spec_ct, task="causal-lm", device="cpu")
+    assert "device_map" not in captured_kwargs[-1]
+
+    # 2. NF4 path (_configure_nf4 -> _set_default_device_map) with explicit device="cuda:0"
     active_quant_cfg.clear()
-    active_quant_cfg.update({"quant_method": "gptq", "bits": 4})
-    spec_gptq = HFModelSpec(repo_or_path="org/Qwen2.5-GPTQ", quantize_mode="auto-prequant")
-    load_hf_model(spec_gptq, task="causal-lm", device="cuda:0")
+    spec_nf4 = HFModelSpec(repo_or_path="org/Qwen2.5-BF16", quantize_nf4=True)
+    load_hf_model(spec_nf4, task="causal-lm", device="cuda:0")
+    assert captured_kwargs[-1]["device_map"] == "auto"
+
+    load_hf_model(spec_nf4, task="causal-lm", device="cpu")
+    assert "device_map" not in captured_kwargs[-1]
+
+    # 3. Generic prequantized path (quant_method="fp8" -> _set_default_device_map) on "cuda:1"
+    active_quant_cfg.clear()
+    active_quant_cfg.update({"quant_method": "fp8"})
+    spec_fp8 = HFModelSpec(repo_or_path="org/Qwen2.5-FP8", quantize_mode="auto-prequant")
+    load_hf_model(spec_fp8, task="causal-lm", device="cuda:1")
     assert captured_kwargs[-1]["device_map"] == "auto"
 
 

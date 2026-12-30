@@ -474,6 +474,24 @@ def _has_complete_anchor_cache(anchor_cache_npz: Path) -> bool:
     )
 
 
+def _prune_stale_atlas_study_dirs(atlas_dir: Path, keep_study_ids: set[str]) -> list[str]:
+    removed: list[str] = []
+    if not atlas_dir.is_dir():
+        return removed
+    resolved_root = atlas_dir.resolve()
+    for child in sorted(atlas_dir.iterdir()):
+        if child.is_symlink() or not child.is_dir():
+            continue
+        if child.name in keep_study_ids:
+            continue
+        resolved_child = child.resolve()
+        if resolved_child == resolved_root or not resolved_child.is_relative_to(resolved_root):
+            continue
+        shutil.rmtree(resolved_child)
+        removed.append(child.name)
+    return removed
+
+
 def _discover_completed_report_dirs(
     reports_root: Path,
     evals_dir: Path,
@@ -1134,8 +1152,12 @@ def _combined_output_tail(
     *,
     limit: int = 500,
 ) -> str:
-    parts = [part.strip() for part in (stdout, stderr) if part and part.strip()]
-    return "\n".join(parts)[-limit:]
+    s_out = stdout.strip() if stdout else ""
+    s_err = stderr.strip() if stderr else ""
+    if s_out and s_err:
+        half = max(1, limit // 2)
+        return f"stdout={s_out[-half:]}\nstderr={s_err[-half:]}"
+    return (s_out or s_err)[-limit:]
 
 
 def _run_smoke_item_triton_and_bench(out_dir: Path) -> dict[str, object]:
@@ -1337,10 +1359,11 @@ def _require_requested_eval_scores(
     *,
     label: str,
 ) -> None:
+    lowered = [task.lower() for task in tasks]
     missing: list[str] = []
-    if "gsm8k" in tasks and scores.gsm8k_acc is None:
+    if any("gsm8k" in task for task in lowered) and scores.gsm8k_acc is None:
         missing.append("gsm8k")
-    if "humaneval" in tasks and scores.humaneval_pass1 is None:
+    if any("humaneval" in task for task in lowered) and scores.humaneval_pass1 is None:
         missing.append("humaneval")
     if missing:
         msg = (
@@ -1680,6 +1703,10 @@ def run_v030_batch(  # noqa: C901, PLR0912, PLR0913, PLR0915
                     or completed_dirs
                 )
                 manifest = build_atlas_bundle(bundle_dirs, atlas_dir)
+                _prune_stale_atlas_study_dirs(
+                    atlas_dir,
+                    {entry.study_id for entry in manifest.studies},
+                )
                 atlas_manifest_path = atlas_dir / "manifest.json"
                 leaderboard_path = atlas_dir / "leaderboard.json"
                 build_leaderboard(

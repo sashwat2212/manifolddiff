@@ -2571,7 +2571,7 @@ def test_smoke_triton_and_bench_hardening(
             args=["pytest"],
             returncode=1,
             stdout="FAILED test_triton_chan",
-            stderr="stderr_note",
+            stderr="warning_noise " + ("w" * 800) + " stderr_note",
         )
 
     monkeypatch.setattr("scripts.e2e.run_v030_quant_study.subprocess.run", _fake_pytest_fail)
@@ -2643,13 +2643,13 @@ def test_live_eval_none_score_scrubbing_and_runtime_headroom(
     )
     assert cleaned == {"PATH": "/usr/bin"}
 
-    # 3. run_lm_eval includes combined stdout + stderr tail on non-zero exit.
+    # 3. run_lm_eval includes combined stdout + stderr tails even when stderr is very long.
     def _fake_fail_lm_eval(*_args: object, **_kwargs: object) -> sp.CompletedProcess[str]:
         return sp.CompletedProcess(
             args=["lm_eval"],
             returncode=1,
             stdout="STDOUT_CRASH_REASON",
-            stderr="STDERR_DETAIL",
+            stderr=("tqdm_bar " * 200) + "STDERR_DETAIL",
         )
 
     monkeypatch.setattr("scripts.e2e.eval_downstream.subprocess.run", _fake_fail_lm_eval)
@@ -2663,7 +2663,7 @@ def test_live_eval_none_score_scrubbing_and_runtime_headroom(
         )
     assert "STDERR_DETAIL" in str(exc_info.value)
 
-    # 4. _eval_and_write_live_record fails closed when gsm8k or humaneval returns None.
+    # 4. _eval_and_write_live_record fails closed on None scores, but accepts genuine 0.0 scores.
     fake_tok = SimpleNamespace()
 
     def _fake_tok_from_pretrained(*_args: object, **_kwargs: object) -> object:
@@ -2700,3 +2700,74 @@ def test_live_eval_none_score_scrubbing_and_runtime_headroom(
             model_backend="vllm",
         )
     assert not (evals_dir / f"{V030_STUDY_SPECS[0].study_id}.json").exists()
+
+    def _fake_zero_lm_eval(**_kwargs: object) -> EvalScores:
+        return EvalScores(gsm8k_acc=0.0, humaneval_pass1=0.0, raw_files=("z.json",))
+
+    monkeypatch.setattr("scripts.e2e.run_v030_quant_study.run_lm_eval", _fake_zero_lm_eval)
+    _eval_and_write_live_record(
+        V030_STUDY_SPECS[0],
+        evals_dir,
+        eval_bin="lm_eval",
+        model_backend="vllm",
+    )
+    zero_rec = json.loads((evals_dir / f"{V030_STUDY_SPECS[0].study_id}.json").read_text("utf-8"))
+    assert zero_rec["gsm8k_acc"] == 0.0
+    assert zero_rec["humaneval_pass1"] == 0.0
+
+
+def test_v030_live_run_prunes_stale_dry_run_atlas_dirs_and_excludes_dry_run_evals(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    out_dir = tmp_path / "mixed_dry_then_live"
+    track1_ids = [spec.study_id for spec in V030_STUDY_SPECS if spec.track == 1]
+    track2_ids = [spec.study_id for spec in V030_STUDY_SPECS if spec.track == 2]
+
+    # Step 1: Run dry-run Track 1 -> populates atlas/<track1>/* and dry_run=true evals.
+    dry_res = run_v030_batch(
+        out_dir=out_dir,
+        study_ids=track1_ids,
+        dry_run=True,
+        allow_poweroff_fallback=False,
+    )
+    assert len(dry_res.completed_studies) == 7
+    atlas_dir = out_dir / "atlas"
+    assert (atlas_dir / track1_ids[0]).is_dir()
+
+    # Step 2: Run live Track 2 in the SAME --out directory.
+    def _fake_live_diff(
+        spec_a: HFModelSpec,
+        spec_b: HFModelSpec,
+        **kwargs: object,
+    ) -> object:
+        return _make_mock_diff_report(str(kwargs["study_id"]), spec_a, spec_b)
+
+    monkeypatch.setattr("scripts.e2e.run_v030_quant_study.diff_hf_models", _fake_live_diff)
+    live_res = run_v030_batch(
+        out_dir=out_dir,
+        study_ids=track2_ids,
+        dry_run=False,
+        skip_eval=False,
+        skip_prune=True,
+        allow_no_killswitch=True,
+    )
+    assert len(live_res.completed_studies) == 4
+    assert live_res.atlas_manifest_path is not None
+    assert live_res.leaderboard_path is not None
+
+    manifest = AtlasManifest.model_validate_json(
+        live_res.atlas_manifest_path.read_text(encoding="utf-8")
+    )
+    assert manifest.study_count == 4
+    assert {entry.study_id for entry in manifest.studies} == set(track2_ids)
+
+    # Stale dry-run Track 1 directories must be pruned from atlas_dir so uploads stay clean.
+    atlas_subdirs = {child.name for child in atlas_dir.iterdir() if child.is_dir()}
+    assert atlas_subdirs == set(track2_ids)
+
+    # Leaderboard in live mode must exclude all dry-run Track 1 evals and dry-run anchor.
+    lb_live = json.loads(live_res.leaderboard_path.read_text(encoding="utf-8"))
+    live_study_ids = {entry["study_id"] for entry in lb_live["entries"]}
+    assert live_study_ids == set(track2_ids)
+    assert verify_sha256sums(atlas_dir / "SHA256SUMS.txt", atlas_dir) > 0

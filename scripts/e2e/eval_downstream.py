@@ -409,6 +409,20 @@ def _build_task_env(task: str, base_env: Mapping[str, str] | None) -> dict[str, 
     return child_env
 
 
+def _combined_output_tail(
+    stdout: str | None,
+    stderr: str | None,
+    *,
+    limit: int = 1000,
+) -> str:
+    s_out = stdout.strip() if stdout else ""
+    s_err = stderr.strip() if stderr else ""
+    if s_out and s_err:
+        half = max(1, limit // 2)
+        return f"stdout={s_out[-half:]}\nstderr={s_err[-half:]}"
+    return (s_out or s_err)[-limit:]
+
+
 def run_lm_eval(  # noqa: PLR0913
     *,
     model_args: str,
@@ -472,10 +486,7 @@ def run_lm_eval(  # noqa: PLR0913
             timeout=opts.timeout_s,
         )
         if proc.returncode != 0:
-            output_parts = [
-                part.strip() for part in (proc.stdout, proc.stderr) if part and part.strip()
-            ]
-            combined_tail = "\n".join(output_parts)[-1000:]
+            combined_tail = _combined_output_tail(proc.stdout, proc.stderr, limit=1000)
             msg = f"lm_eval task {task!r} exited with status {proc.returncode}: {combined_tail}"
             raise RuntimeError(msg)
 
