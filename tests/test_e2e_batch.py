@@ -6,8 +6,11 @@ import hashlib
 import http.server
 import importlib
 import json
+import os
+import signal
 import threading
 import time
+from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast
 
@@ -36,6 +39,7 @@ from scripts.e2e.e2e_killswitch import (
 )
 from scripts.e2e.eval_downstream import (
     DEFAULT_EVAL_BIN,
+    EvalScores,
     compute_wikitext2_ppl,
     parse_lm_eval_results,
     run_lm_eval,
@@ -48,23 +52,26 @@ from scripts.e2e.run_atlas_batch import (
     FLAGSHIP_STUDY_IDS,
     QWEN_BASE_MODEL_ID,
     QWEN_INSTRUCT_MODEL_ID,
+    PreemptionError,
     resolve_vision_pair,
     run_batch,
     verify_sha256sums,
 )
 from scripts.e2e.run_atlas_batch import main as batch_main
 from scripts.e2e.run_v030_quant_study import (
+    QWEN7B_INSTRUCT_ID,
     V030_STUDY_IDS,
     V030_STUDY_SPECS,
     RuntimeWatchdog,
     prune_hf_cache_for_repo,
+    resolve_lm_eval_backend_and_args,
+    run_fd_ulp_sweep,
     run_v030_batch,
 )
 from scripts.e2e.run_v030_quant_study import main as v030_main
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
-    from pathlib import Path
 
     from manifolddiff.hf_adapter import HFModelSpec
 
@@ -794,20 +801,21 @@ def test_run_lm_eval_uses_scrubbed_env_and_parses_results(
 
     def _fake_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
         captured.append({"cmd": cmd, "kwargs": kwargs})
-        out_dir.mkdir(parents=True, exist_ok=True)
-        payload = {
-            "results": {
-                "gsm8k": {"exact_match,strict-match": 0.875},
-                "humaneval": {"pass@1,create_test": 0.75},
-            }
-        }
-        (out_dir / "results_2026-12-29.json").write_text(json.dumps(payload), encoding="utf-8")
+        task_name = cmd[cmd.index("--tasks") + 1]
+        task_out = Path(cmd[cmd.index("--output_path") + 1])
+        task_out.mkdir(parents=True, exist_ok=True)
+        if task_name == "gsm8k":
+            payload = {"results": {"gsm8k": {"exact_match,strict-match": 0.875}}}
+        else:
+            payload = {"results": {"humaneval": {"pass@1,create_test": 0.75}}}
+        (task_out / "results_2026-12-29.json").write_text(json.dumps(payload), encoding="utf-8")
         return SimpleNamespace(returncode=0, stdout="ok", stderr="")
 
     monkeypatch.setattr("scripts.e2e.eval_downstream.subprocess.run", _fake_run)
 
     raw_env = {
         "PATH": "/opt/venv-eval/bin:/usr/bin",
+        "HF_ALLOW_CODE_EVAL": "1",
         "E2E_API_KEY": "must-strip",
         "E2E_AUTH_TOKEN": "must-strip",
         "E2E_PROJECT_ID": "must-strip",
@@ -827,17 +835,8 @@ def test_run_lm_eval_uses_scrubbed_env_and_parses_results(
         dry_run=False,
     )
 
-    assert len(captured) == 1
-    cmd = cast("list[str]", captured[0]["cmd"])
-    kwargs = cast("dict[str, object]", captured[0]["kwargs"])
-    child_env = cast("dict[str, str]", kwargs["env"])
-    assert cmd[0] == DEFAULT_EVAL_BIN
-    assert "--confirm_run_unsafe_code" in cmd
-    assert "--limit" in cmd
-    assert "8" in cmd
-    assert kwargs.get("shell", False) is False
-    assert child_env["HF_ALLOW_CODE_EVAL"] == "1"
-    for secret_key in (
+    assert len(captured) == 2
+    secret_keys = (
         "E2E_API_KEY",
         "E2E_AUTH_TOKEN",
         "E2E_PROJECT_ID",
@@ -846,13 +845,49 @@ def test_run_lm_eval_uses_scrubbed_env_and_parses_results(
         "HUGGING_FACE_HUB_TOKEN",
         "R2_SECRET_ACCESS_KEY",
         "CLOUDFLARE_API_TOKEN",
-    ):
-        assert secret_key not in child_env
+    )
+
+    # First call: gsm8k (5-shot, NO code-eval env or unsafe-code flag).
+    gsm_cmd = cast("list[str]", captured[0]["cmd"])
+    gsm_kwargs = cast("dict[str, object]", captured[0]["kwargs"])
+    gsm_env = cast("dict[str, str]", gsm_kwargs["env"])
+    assert gsm_cmd[0] == DEFAULT_EVAL_BIN
+    assert gsm_cmd[gsm_cmd.index("--tasks") + 1] == "gsm8k"
+    assert gsm_cmd[gsm_cmd.index("--num_fewshot") + 1] == "5"
+    assert "--confirm_run_unsafe_code" not in gsm_cmd
+    assert "HF_ALLOW_CODE_EVAL" not in gsm_env
+    assert gsm_cmd[gsm_cmd.index("--limit") + 1] == "8"
+    assert gsm_kwargs.get("shell", False) is False
+    for secret_key in secret_keys:
+        assert secret_key not in gsm_env
+
+    # Second call: humaneval (0-shot, WITH code-eval env and unsafe-code flag).
+    he_cmd = cast("list[str]", captured[1]["cmd"])
+    he_kwargs = cast("dict[str, object]", captured[1]["kwargs"])
+    he_env = cast("dict[str, str]", he_kwargs["env"])
+    assert he_cmd[0] == DEFAULT_EVAL_BIN
+    assert he_cmd[he_cmd.index("--tasks") + 1] == "humaneval"
+    assert he_cmd[he_cmd.index("--num_fewshot") + 1] == "0"
+    assert "--confirm_run_unsafe_code" in he_cmd
+    assert he_env["HF_ALLOW_CODE_EVAL"] == "1"
+    assert he_cmd[he_cmd.index("--limit") + 1] == "8"
+    assert he_kwargs.get("shell", False) is False
+    for secret_key in secret_keys:
+        assert secret_key not in he_env
 
     assert scores.gsm8k_acc == pytest.approx(87.5)
     assert scores.humaneval_pass1 == pytest.approx(75.0)
     reparsed = parse_lm_eval_results(out_dir)
     assert reparsed == scores
+
+    # Comma-joined tasks must fail closed so gsm8k/humaneval isolation cannot be bypassed.
+    with pytest.raises(ValueError, match="without commas"):
+        run_lm_eval(
+            model_args="pretrained=Qwen/Qwen2.5-7B-Instruct",
+            output_dir=out_dir,
+            tasks=("gsm8k,humaneval",),
+            dry_run=True,
+        )
 
 
 def _write_mock_study_summary(  # noqa: PLR0913
@@ -1242,3 +1277,533 @@ def test_v030_quant_study_dry_run_end_to_end(tmp_path: Path) -> None:
     assert root_count >= 11 * 5 + 2  # 11 studies * 5 files + manifest.json + leaderboard.json
     sums_text = (atlas_dir / "SHA256SUMS.txt").read_text(encoding="utf-8")
     assert "  leaderboard.json" in sums_text
+
+
+def test_resolve_lm_eval_backend_and_args_per_quant_format() -> None:
+    by_id = {spec.study_id: spec for spec in V030_STUDY_SPECS}
+
+    bf16_backend, bf16_args = resolve_lm_eval_backend_and_args(by_id["qwen7b-bf16-vs-nf4"].model_a)
+    assert bf16_backend == "vllm"
+    assert bf16_args == "pretrained=Qwen/Qwen2.5-7B-Instruct,dtype=bfloat16"
+
+    nf4_backend, nf4_args = resolve_lm_eval_backend_and_args(by_id["qwen7b-bf16-vs-nf4"].model_b)
+    assert nf4_backend == "hf"
+    assert nf4_args == (
+        "pretrained=Qwen/Qwen2.5-7B-Instruct,dtype=bfloat16,"
+        "load_in_4bit=True,bnb_4bit_quant_type=nf4,"
+        "bnb_4bit_use_double_quant=True,bnb_4bit_compute_dtype=float32"
+    )
+
+    gguf_backend, gguf_args = resolve_lm_eval_backend_and_args(
+        by_id["qwen7b-bf16-vs-gguf-q4km"].model_b,
+        tokenizer_repo=by_id["qwen7b-bf16-vs-gguf-q4km"].model_a.repo_or_path,
+    )
+    assert gguf_backend == "hf"
+    assert gguf_args == (
+        "pretrained=bartowski/Qwen2.5-7B-Instruct-GGUF,dtype=bfloat16,"
+        "gguf_file=Qwen2.5-7B-Instruct-Q4_K_M.gguf,"
+        "tokenizer=Qwen/Qwen2.5-7B-Instruct"
+    )
+
+    gptq_backend, gptq_args = resolve_lm_eval_backend_and_args(
+        by_id["qwen7b-bf16-vs-gptq-int4"].model_b
+    )
+    assert gptq_backend == "vllm"
+    assert gptq_args == "pretrained=Qwen/Qwen2.5-7B-Instruct-GPTQ-Int4,dtype=auto"
+
+
+def _make_mock_diff_report(study_id: str, spec_a: HFModelSpec, spec_b: HFModelSpec) -> object:
+    from manifolddiff.io.schema import (  # noqa: PLC0415
+        DiffReport,
+        LayerMetricsRecord,
+        ProvenanceMetadata,
+    )
+
+    return DiffReport(
+        study_id=study_id,
+        title="mock",
+        description="mock",
+        provenance=ProvenanceMetadata(
+            pytorch_version=torch.__version__,
+            device="cpu",
+            dtype="float32",
+            seed=42,
+            engine="statistical",
+            ad_backend="central_fd",
+            damping_eps=1e-5,
+            probe_count=4,
+            sample_count=4,
+            model_a_id=spec_a.repo_or_path,
+            model_b_id=spec_b.repo_or_path,
+        ),
+        layers=[
+            LayerMetricsRecord(
+                study_id=study_id,
+                layer_idx=0,
+                layer_name="layer0",
+                msa_distance=0.2,
+                msa_similarity=0.8,
+                msa_ci_low=0.1,
+                msa_ci_high=0.3,
+                hilbert_distance=0.2,
+                cka_linear=0.95,
+                cka_rbf=0.94,
+                rsa_spearman=0.9,
+                divergence_gap=0.15,
+                airm_distance=0.2,
+                log_euclid_distance=0.2,
+                bures_w_distance=0.2,
+                cond_a=1.0,
+                cond_b=1.2,
+                logdet_a=0.0,
+                logdet_b=0.1,
+                eff_rank_a=2.0,
+                eff_rank_b=2.0,
+                top_gen_eigvals=[1.0, 0.5],
+                ad_backend="central_fd",
+                degenerate_flag=False,
+            )
+        ],
+    )
+
+
+def _install_live_eval_stubs(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    events: list[str],
+    tok_calls: list[str],
+    lm_eval_calls: list[dict[str, object]],
+) -> None:
+    real_import = importlib.import_module
+
+    class _FakeAutoTokenizer:
+        @staticmethod
+        def from_pretrained(repo: str, **_kw: object) -> object:
+            tok_calls.append(repo)
+            return _TinyTokenizer()
+
+    def _fake_import(name: str, package: str | None = None) -> object:
+        if name == "transformers":
+            return SimpleNamespace(AutoTokenizer=_FakeAutoTokenizer)
+        return real_import(name, package)
+
+    def _fake_load_hf(spec: HFModelSpec, *, task: str = "causal-lm") -> nn.Module:
+        _ = task
+        events.append(f"load:{spec.repo_or_path}")
+        return _TinyCausalLM().eval()
+
+    def _fake_ppl(_model: nn.Module, _tok: object) -> float:
+        events.append("wikitext2_ppl")
+        return 6.25
+
+    def _fake_lm_eval(**kwargs: object) -> EvalScores:
+        lm_eval_calls.append(dict(kwargs))
+        return EvalScores(gsm8k_acc=85.5, humaneval_pass1=76.0)
+
+    monkeypatch.setattr(importlib, "import_module", _fake_import)
+    monkeypatch.setattr(
+        "scripts.e2e.run_v030_quant_study.gc.collect",
+        lambda: (events.append("gc.collect"), 0)[1],
+    )
+
+    def _fake_device_name(_idx: int = 0) -> str:
+        return "NVIDIA A100-SXM4-80GB"
+
+    monkeypatch.setattr("scripts.e2e.run_v030_quant_study.torch.cuda.is_available", lambda: True)
+    monkeypatch.setattr(
+        "scripts.e2e.run_v030_quant_study.torch.cuda.get_device_name",
+        _fake_device_name,
+    )
+    monkeypatch.setattr(
+        "scripts.e2e.run_v030_quant_study.torch.cuda.empty_cache",
+        lambda: events.append("cuda.empty_cache"),
+    )
+    monkeypatch.setattr(
+        "scripts.e2e.run_v030_quant_study.torch.cuda.reset_peak_memory_stats",
+        lambda: events.append("cuda.reset_peak_memory_stats"),
+    )
+    monkeypatch.setattr("scripts.e2e.run_v030_quant_study.load_hf_model", _fake_load_hf)
+    monkeypatch.setattr("scripts.e2e.run_v030_quant_study.compute_wikitext2_ppl", _fake_ppl)
+    monkeypatch.setattr(
+        "scripts.e2e.run_v030_quant_study.measure_cuda_vram_gb",
+        lambda: (events.append("measure_vram"), 4.9)[1],
+    )
+    monkeypatch.setattr("scripts.e2e.run_v030_quant_study.run_lm_eval", _fake_lm_eval)
+
+
+def test_live_eval_resets_cuda_peak_memory_and_routes_gguf_tokenizer(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: list[str] = []
+    tok_calls: list[str] = []
+    lm_eval_calls: list[dict[str, object]] = []
+    _install_live_eval_stubs(
+        monkeypatch,
+        events=events,
+        tok_calls=tok_calls,
+        lm_eval_calls=lm_eval_calls,
+    )
+
+    study_id = "qwen7b-bf16-vs-gguf-q4km"
+    by_id = {spec.study_id: spec for spec in V030_STUDY_SPECS}
+    gguf_spec = by_id[study_id]
+
+    def _fake_diff_hf(spec_a: HFModelSpec, spec_b: HFModelSpec, **_kw: object) -> object:
+        return _make_mock_diff_report(study_id, spec_a, spec_b)
+
+    monkeypatch.setattr("scripts.e2e.run_v030_quant_study.diff_hf_models", _fake_diff_hf)
+
+    summary = run_v030_batch(
+        out_dir=tmp_path / "live_gguf_vram",
+        study_ids=[study_id],
+        dry_run=False,
+        skip_prune=True,
+        allow_no_killswitch=True,
+    )
+    assert summary.completed_studies == [study_id]
+
+    # Anchor eval runs first (reset -> load anchor -> ppl -> vram -> cleanup),
+    # then GGUF variant eval runs (reset -> load gguf -> ppl -> vram -> cleanup).
+    assert events[:9] == [
+        "gc.collect",
+        "cuda.empty_cache",
+        "cuda.reset_peak_memory_stats",
+        f"load:{QWEN7B_INSTRUCT_ID}",
+        "wikitext2_ppl",
+        "measure_vram",
+        "gc.collect",
+        "cuda.empty_cache",
+        "cuda.reset_peak_memory_stats",
+    ]
+    assert events[9:18] == [
+        "gc.collect",
+        "cuda.empty_cache",
+        "cuda.reset_peak_memory_stats",
+        f"load:{gguf_spec.model_b.repo_or_path}",
+        "wikitext2_ppl",
+        "measure_vram",
+        "gc.collect",
+        "cuda.empty_cache",
+        "cuda.reset_peak_memory_stats",
+    ]
+    # Both anchor and GGUF tokenizer loads must use Qwen/Qwen2.5-7B-Instruct (fallback for GGUF).
+    assert tok_calls == [QWEN7B_INSTRUCT_ID, QWEN7B_INSTRUCT_ID]
+    assert len(lm_eval_calls) == 2
+    assert lm_eval_calls[0]["model_backend"] == "vllm"
+    assert lm_eval_calls[1]["model_backend"] == "hf"
+    assert f"tokenizer={QWEN7B_INSTRUCT_ID}" in str(lm_eval_calls[1]["model_args"])
+    assert f"gguf_file={gguf_spec.model_b.gguf_file}" in str(lm_eval_calls[1]["model_args"])
+
+
+def test_v030_live_mode_fails_closed_without_killswitch_env(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for key in ("E2E_API_KEY", "E2E_AUTH_TOKEN", "E2E_PROJECT_ID", "E2E_NODE_ID"):
+        monkeypatch.delenv(key, raising=False)
+
+    with pytest.raises(ValueError, match="E2E kill-switch"):
+        run_v030_batch(
+            out_dir=tmp_path / "live_no_ks",
+            study_ids=[V030_STUDY_IDS[0]],
+            dry_run=False,
+        )
+
+    # Explicit --allow-no-killswitch CLI opt-out allows live run without E2E_* env vars.
+    study_id = V030_STUDY_IDS[0]
+
+    def _fake_diff_hf(spec_a: HFModelSpec, spec_b: HFModelSpec, **_kw: object) -> object:
+        return _make_mock_diff_report(study_id, spec_a, spec_b)
+
+    monkeypatch.setattr("scripts.e2e.run_v030_quant_study.diff_hf_models", _fake_diff_hf)
+    rc = v030_main(
+        [
+            "--out",
+            str(tmp_path / "live_opt_out"),
+            "--studies",
+            study_id,
+            "--skip-eval",
+            "--skip-prune",
+            "--allow-no-killswitch",
+        ]
+    )
+    assert rc == 0
+
+
+def test_runtime_watchdog_concurrent_trigger_waits_for_completion(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    started = threading.Event()
+    release = threading.Event()
+    second_returned = threading.Event()
+    call_count = 0
+
+    def _slow_terminate(
+        cfg: E2EKillSwitchConfig,
+        *,
+        dry_run: bool = False,
+        allow_poweroff_fallback: bool = True,
+    ) -> TerminationResult:
+        nonlocal call_count
+        _ = (dry_run, allow_poweroff_fallback)
+        call_count += 1
+        started.set()
+        assert release.wait(timeout=2.0)
+        return TerminationResult(
+            api_terminated=True,
+            attempts=1,
+            status_code=200,
+            poweroff_fallback_triggered=False,
+            message=f"terminated-{cfg.node_id}",
+        )
+
+    monkeypatch.setattr("scripts.e2e.run_v030_quant_study.terminate_e2e_node", _slow_terminate)
+    ks_cfg = E2EKillSwitchConfig(
+        api_key="k",
+        auth_token="t",  # noqa: S106
+        project_id="p",
+        node_id="concurrent-node",
+    )
+    wd = RuntimeWatchdog(max_runtime_s=10.0, kill_switch_cfg=ks_cfg, dry_run=False)
+    results: list[TerminationResult | None] = []
+
+    t1 = threading.Thread(target=lambda: results.append(wd.trigger_once()))
+    t1.start()
+    assert started.wait(timeout=2.0)
+
+    def _call_second() -> None:
+        results.append(wd.trigger_once())
+        second_returned.set()
+
+    t2 = threading.Thread(target=_call_second)
+    t2.start()
+    time.sleep(0.05)
+    assert not second_returned.is_set()
+
+    release.set()
+    t1.join(timeout=2.0)
+    t2.join(timeout=2.0)
+    assert second_returned.is_set()
+    assert call_count == 1
+    assert len(results) == 2
+    assert results[0] == results[1]
+    assert results[0] is not None
+    assert results[0].message == "terminated-concurrent-node"
+
+
+def test_runtime_watchdog_sigterm_raises_preemption_and_finally_terminates(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    terminate_calls: list[str] = []
+
+    def _fake_terminate(
+        cfg: E2EKillSwitchConfig,
+        *,
+        dry_run: bool = False,
+        allow_poweroff_fallback: bool = True,
+    ) -> TerminationResult:
+        _ = (dry_run, allow_poweroff_fallback)
+        terminate_calls.append(cfg.node_id)
+        return TerminationResult(
+            api_terminated=True,
+            attempts=1,
+            status_code=200,
+            poweroff_fallback_triggered=False,
+            message="terminated-after-preemption",
+        )
+
+    monkeypatch.setattr("scripts.e2e.run_v030_quant_study.terminate_e2e_node", _fake_terminate)
+
+    # Directly verify SIGTERM handler raises PreemptionError without calling terminate_e2e_node.
+    ks_cfg = E2EKillSwitchConfig(
+        api_key="k",
+        auth_token="t",  # noqa: S106
+        project_id="p",
+        node_id="sigterm-node",
+    )
+    with RuntimeWatchdog(max_runtime_s=10.0, kill_switch_cfg=ks_cfg, dry_run=False) as wd:
+        with pytest.raises(PreemptionError, match="Preempted by signal"):
+            os.kill(os.getpid(), signal.SIGTERM)
+        assert wd.preempted is True
+        assert terminate_calls == []
+
+    # Verify run_v030_batch catches PreemptionError and triggers kill-switch in finally:.
+    monkeypatch.setenv("E2E_API_KEY", "k")
+    monkeypatch.setenv("E2E_AUTH_TOKEN", "t")
+    monkeypatch.setenv("E2E_PROJECT_ID", "p")
+    monkeypatch.setenv("E2E_NODE_ID", "batch-sigterm-node")
+
+    def _sigterm_during_study(_spec: object, *, seed: int) -> object:
+        _ = seed
+        os.kill(os.getpid(), signal.SIGTERM)
+        msg = "unreachable"
+        raise AssertionError(msg)
+
+    monkeypatch.setattr(
+        "scripts.e2e.run_v030_quant_study._run_dry_v030_study", _sigterm_during_study
+    )
+    summary = run_v030_batch(
+        out_dir=tmp_path / "sigterm_batch",
+        study_ids=[V030_STUDY_IDS[0]],
+        dry_run=True,
+        allow_poweroff_fallback=False,
+    )
+    assert summary.preempted is True
+    assert summary.completed_studies == []
+    assert terminate_calls == ["batch-sigterm-node"]
+    assert summary.termination_result is not None
+    assert summary.termination_result.message == "terminated-after-preemption"
+
+
+def test_smoke_check_fd_ulp_sweep_runs_on_loaded_qwen_model(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_qwen_bf16 = _LiveFakeQwen(d_model=64, vocab=48, seed=3).to(torch.bfloat16).eval()
+    direct_res = run_fd_ulp_sweep(fake_qwen_bf16)
+    assert direct_res["name"] == "fd_ulp_sweep"
+    assert direct_res["status"] == "pass"
+    detail = str(direct_res["detail"])
+    assert "model.layers.0" in detail
+    assert "model.layers.2" in detail
+    for mult_tag in ("'4x'", "'6x'", "'8x'"):
+        assert mult_tag in detail
+
+    loaded_specs: list[HFModelSpec] = []
+
+    def _fake_load(spec: HFModelSpec, *, task: str = "causal-lm") -> nn.Module:
+        assert task == "causal-lm"
+        loaded_specs.append(spec)
+        return _LiveFakeQwen(d_model=64, vocab=48, seed=5).to(torch.bfloat16).eval()
+
+    monkeypatch.setattr("scripts.e2e.run_v030_quant_study.load_hf_model", _fake_load)
+    loaded_res = run_fd_ulp_sweep()
+    assert loaded_res["status"] == "pass"
+    assert len(loaded_specs) == 1
+    assert loaded_specs[0].repo_or_path == QWEN7B_INSTRUCT_ID
+    assert loaded_specs[0].dtype == "bfloat16"
+
+
+def test_v030_live_completion_marker_waits_for_eval_and_resume_checks_eval(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    study_id = V030_STUDY_IDS[0]
+    out_dir = tmp_path / "live_order"
+    events: list[str] = []
+
+    def _fake_diff_hf(
+        spec_a: HFModelSpec,
+        spec_b: HFModelSpec,
+        **_kw: object,
+    ) -> object:
+        events.append("diff")
+        return _make_mock_diff_report(study_id, spec_a, spec_b)
+
+    def _fake_anchor(evals_dir: Path, **_kw: object) -> None:
+        events.append("anchor_eval")
+        (evals_dir / "anchor.json").write_text(
+            json.dumps(
+                {
+                    "variant": "bf16-anchor",
+                    "family": "quantization",
+                    "bits": 16.0,
+                    "vram_gb": 15.2,
+                    "wikitext2_ppl": 6.0,
+                    "gsm8k_acc": 90.0,
+                    "humaneval_pass1": 80.0,
+                    "notes": "mock",
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    def _write_study_eval_file(evals_dir: Path) -> None:
+        (evals_dir / f"{study_id}.json").write_text(
+            json.dumps(
+                {
+                    "study_id": study_id,
+                    "variant": "nf4-bnb",
+                    "family": "quantization",
+                    "bits": 4.0,
+                    "vram_gb": 5.4,
+                    "wikitext2_ppl": 6.5,
+                    "gsm8k_acc": 80.0,
+                    "humaneval_pass1": 70.0,
+                    "notes": "mock",
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    def _failing_live_eval(spec: object, evals_dir: Path, **_kw: object) -> None:
+        _ = (spec, evals_dir)
+        events.append("study_eval_failed")
+        msg = "simulated eval failure"
+        raise RuntimeError(msg)
+
+    def _fake_live_eval(spec: object, evals_dir: Path, **_kw: object) -> None:
+        _ = spec
+        marker = out_dir / "reports" / study_id / ".completed.json"
+        # Completion marker must NOT exist yet while eval is running.
+        assert not marker.exists()
+        events.append("study_eval")
+        _write_study_eval_file(evals_dir)
+
+    def _rerun_live_eval(spec: object, evals_dir: Path, **_kw: object) -> None:
+        _ = spec
+        events.append("study_eval_rerun")
+        _write_study_eval_file(evals_dir)
+
+    monkeypatch.setattr("scripts.e2e.run_v030_quant_study.diff_hf_models", _fake_diff_hf)
+    monkeypatch.setattr("scripts.e2e.run_v030_quant_study._eval_and_write_anchor", _fake_anchor)
+    monkeypatch.setattr(
+        "scripts.e2e.run_v030_quant_study._eval_and_write_live_record",
+        _failing_live_eval,
+    )
+
+    # If eval fails, .completed.json must NOT be written.
+    with pytest.raises(RuntimeError, match="simulated eval failure"):
+        run_v030_batch(
+            out_dir=out_dir,
+            study_ids=[study_id],
+            dry_run=False,
+            skip_prune=True,
+            allow_no_killswitch=True,
+        )
+    assert not (out_dir / "reports" / study_id / ".completed.json").exists()
+
+    events.clear()
+    monkeypatch.setattr(
+        "scripts.e2e.run_v030_quant_study._eval_and_write_live_record",
+        _fake_live_eval,
+    )
+    res1 = run_v030_batch(
+        out_dir=out_dir,
+        study_ids=[study_id],
+        dry_run=False,
+        skip_prune=True,
+        allow_no_killswitch=True,
+    )
+    assert res1.completed_studies == [study_id]
+    assert events == ["diff", "anchor_eval", "study_eval"]
+    assert (out_dir / "reports" / study_id / ".completed.json").is_file()
+
+    # Deleting evals/<study_id>.json forces resume to re-run instead of skipping.
+    (out_dir / "evals" / f"{study_id}.json").unlink()
+    events.clear()
+    monkeypatch.setattr(
+        "scripts.e2e.run_v030_quant_study._eval_and_write_live_record",
+        _rerun_live_eval,
+    )
+    res2 = run_v030_batch(
+        out_dir=out_dir,
+        study_ids=[study_id],
+        dry_run=False,
+        skip_prune=True,
+        allow_no_killswitch=True,
+    )
+    assert res2.skipped_studies == []
+    assert res2.completed_studies == [study_id]
+    assert "study_eval_rerun" in events

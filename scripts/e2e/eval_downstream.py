@@ -309,15 +309,19 @@ def _validate_eval_bin(eval_bin: str) -> str:
     return clean
 
 
-def _build_lm_eval_cmd(
+def _build_task_cmd(
     *,
+    task: str,
     model_args: str,
-    output_dir: Path,
+    task_output_dir: Path,
     opts: LmEvalRunOptions,
 ) -> list[str]:
     eval_bin = _validate_eval_bin(opts.eval_bin)
-    if not opts.tasks:
-        msg = "At least one lm_eval task must be specified."
+    clean_task = task.strip()
+    if not clean_task or "," in clean_task:
+        msg = (
+            f"Each lm_eval task must be a single non-empty task name without commas, got {task!r}."
+        )
         raise ValueError(msg)
     if opts.limit is not None and opts.limit < 1:
         msg = f"limit must be >= 1 when specified, got {opts.limit}."
@@ -330,19 +334,28 @@ def _build_lm_eval_cmd(
         "--model_args",
         model_args,
         "--tasks",
-        ",".join(opts.tasks),
+        clean_task,
         "--batch_size",
         opts.batch_size,
         "--output_path",
-        str(output_dir),
+        str(task_output_dir),
     ]
-    if "gsm8k" in opts.tasks:
+    if clean_task == "gsm8k":
         cmd.extend(["--num_fewshot", str(opts.num_fewshot_gsm8k)])
-    if "humaneval" in opts.tasks:
-        cmd.append("--confirm_run_unsafe_code")
+    elif clean_task == "humaneval":
+        cmd.extend(["--num_fewshot", "0", "--confirm_run_unsafe_code"])
     if opts.limit is not None:
         cmd.extend(["--limit", str(opts.limit)])
     return cmd
+
+
+def _build_task_env(task: str, base_env: Mapping[str, str] | None) -> dict[str, str]:
+    child_env = scrub_eval_env(base_env)
+    for key in [k for k in child_env if k.upper() == "HF_ALLOW_CODE_EVAL"]:
+        del child_env[key]
+    if task.strip() == "humaneval":
+        child_env["HF_ALLOW_CODE_EVAL"] = "1"
+    return child_env
 
 
 def run_lm_eval(  # noqa: PLR0913
@@ -359,7 +372,11 @@ def run_lm_eval(  # noqa: PLR0913
     env: Mapping[str, str] | None = None,
     dry_run: bool = False,
 ) -> EvalScores:
-    """Run ``lm_eval`` inside the isolated eval venv with all sensitive env vars scrubbed."""
+    """Run ``lm_eval`` per task in isolated subprocesses with least-privilege scrubbed env."""
+    if not tasks:
+        msg = "At least one lm_eval task must be specified."
+        raise ValueError(msg)
+
     opts = LmEvalRunOptions(
         eval_bin=eval_bin,
         model_backend=model_backend,
@@ -370,29 +387,55 @@ def run_lm_eval(  # noqa: PLR0913
         timeout_s=timeout_s,
         dry_run=dry_run,
     )
-    cmd = _build_lm_eval_cmd(model_args=model_args, output_dir=output_dir, opts=opts)
-    child_env = scrub_eval_env(env)
-    if "humaneval" in opts.tasks:
-        child_env["HF_ALLOW_CODE_EVAL"] = "1"
 
-    if dry_run:
-        logger.info("[dry-run] Would execute %s with scrubbed env (%d vars).", cmd, len(child_env))
-        return EvalScores(gsm8k_acc=None, humaneval_pass1=None, raw_files=())
+    gsm8k_acc: float | None = None
+    humaneval_pass1: float | None = None
+    all_raw_files: list[str] = []
 
-    output_dir.mkdir(parents=True, exist_ok=True)
-    proc = subprocess.run(  # noqa: S603
-        cmd,
-        env=child_env,
-        check=False,
-        capture_output=True,
-        text=True,
-        timeout=opts.timeout_s,
+    for task in opts.tasks:
+        task_out = output_dir / task if len(opts.tasks) > 1 else output_dir
+        cmd = _build_task_cmd(
+            task=task,
+            model_args=model_args,
+            task_output_dir=task_out,
+            opts=opts,
+        )
+        child_env = _build_task_env(task, env)
+
+        if dry_run:
+            logger.info(
+                "[dry-run] Would execute %s with scrubbed env (%d vars).",
+                cmd,
+                len(child_env),
+            )
+            continue
+
+        task_out.mkdir(parents=True, exist_ok=True)
+        proc = subprocess.run(  # noqa: S603
+            cmd,
+            env=child_env,
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=opts.timeout_s,
+        )
+        if proc.returncode != 0:
+            stderr_tail = proc.stderr[-1000:] if proc.stderr else ""
+            msg = f"lm_eval task {task!r} exited with status {proc.returncode}: {stderr_tail}"
+            raise RuntimeError(msg)
+
+        parsed = parse_lm_eval_results(task_out)
+        if parsed.gsm8k_acc is not None and gsm8k_acc is None:
+            gsm8k_acc = parsed.gsm8k_acc
+        if parsed.humaneval_pass1 is not None and humaneval_pass1 is None:
+            humaneval_pass1 = parsed.humaneval_pass1
+        all_raw_files.extend(parsed.raw_files)
+
+    return EvalScores(
+        gsm8k_acc=gsm8k_acc,
+        humaneval_pass1=humaneval_pass1,
+        raw_files=tuple(all_raw_files),
     )
-    if proc.returncode != 0:
-        stderr_tail = proc.stderr[-1000:] if proc.stderr else ""
-        msg = f"lm_eval exited with status {proc.returncode}: {stderr_tail}"
-        raise RuntimeError(msg)
-    return parse_lm_eval_results(output_dir)
 
 
 def measure_cuda_vram_gb() -> float:

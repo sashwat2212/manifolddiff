@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import gc
 import hashlib
 import importlib
 import json
@@ -25,8 +26,14 @@ from torch import nn
 from torch.autograd import forward_ad
 
 from manifolddiff.api import DiffConfig, diff_modules
-from manifolddiff.engines.dispatcher import compute_tangents, ulp_fd_step
-from manifolddiff.hf_adapter import HFModelSpec, diff_hf_models
+from manifolddiff.engines.dispatcher import (
+    FD_REL_STEP,
+    FD_ULP_MULTIPLIER,
+    MIN_RMS_FLOOR,
+    compute_tangents,
+    ulp_fd_step,
+)
+from manifolddiff.hf_adapter import HFModelSpec, diff_hf_models, discover_layers, load_hf_model
 from manifolddiff.io.atlas_builder import build_atlas_bundle
 from manifolddiff.io.parquet_io import write_report_parquet
 from manifolddiff.io.safe_loader import validate_gguf_filename
@@ -53,7 +60,7 @@ from scripts.e2e.run_atlas_batch import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable, Iterable, Sequence
     from types import FrameType, TracebackType
 
     from manifolddiff.io.schema import DiffReport
@@ -404,10 +411,17 @@ def _sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _is_study_completed(study_dir: Path, study_id: str) -> bool:
+def _is_study_completed(
+    study_dir: Path,
+    study_id: str,
+    *,
+    eval_record_path: Path | None = None,
+) -> bool:
     marker_path = study_dir / COMPLETION_MARKER_NAME
     layers_path = study_dir / "layers.parquet"
     if not marker_path.is_file() or not layers_path.is_file():
+        return False
+    if eval_record_path is not None and not eval_record_path.is_file():
         return False
     try:
         payload = cast("object", json.loads(marker_path.read_text(encoding="utf-8")))
@@ -451,6 +465,7 @@ class RuntimeWatchdog:
         self._dry_run = dry_run
         self._allow_poweroff_fallback = allow_poweroff_fallback
         self._lock = threading.Lock()
+        self._done = threading.Event()
         self._terminated = False
         self._expired = False
         self._preempted = False
@@ -470,17 +485,26 @@ class RuntimeWatchdog:
     def trigger_once(self) -> TerminationResult | None:
         with self._lock:
             if self._terminated:
-                return self.termination_result
-            self._terminated = True
-        if self._kill_switch_cfg is None:
-            return None
-        result = terminate_e2e_node(
-            self._kill_switch_cfg,
-            dry_run=self._dry_run,
-            allow_poweroff_fallback=self._allow_poweroff_fallback and not self._dry_run,
-        )
-        self.termination_result = result
-        return result
+                is_owner = False
+            else:
+                self._terminated = True
+                is_owner = True
+        if not is_owner:
+            # Wait for the owning caller (e.g. daemon timer thread) to finish HTTP DELETE.
+            self._done.wait()
+            return self.termination_result
+        try:
+            if self._kill_switch_cfg is None:
+                return None
+            result = terminate_e2e_node(
+                self._kill_switch_cfg,
+                dry_run=self._dry_run,
+                allow_poweroff_fallback=self._allow_poweroff_fallback and not self._dry_run,
+            )
+            self.termination_result = result
+            return result
+        finally:
+            self._done.set()
 
     def _on_timeout(self) -> None:
         self._expired = True
@@ -491,11 +515,8 @@ class RuntimeWatchdog:
         self.trigger_once()
 
     def _on_sigterm(self, signum: int, _frame: FrameType | None) -> None:
+        # Keep the signal handler async-signal-safe: no logging, locks, or network I/O here.
         self._preempted = True
-        if self._timer is not None:
-            self._timer.cancel()
-        logger.warning("Received signal %d; triggering kill-switch and aborting batch.", signum)
-        self.trigger_once()
         msg = f"Preempted by signal {signum}"
         raise PreemptionError(msg)
 
@@ -608,16 +629,48 @@ def _run_dry_v030_study(spec: V030StudySpec, *, seed: int) -> DiffReport:
     )
 
 
-def _live_model_args(spec: HFModelSpec) -> str:
-    parts = [f"pretrained={spec.repo_or_path}", f"dtype={spec.dtype}"]
+def resolve_lm_eval_backend_and_args(
+    spec: HFModelSpec,
+    *,
+    tokenizer_repo: str | None = None,
+    default_backend: str = "vllm",
+) -> tuple[str, str]:
+    """Select the compatible ``lm_eval`` backend and ``--model_args`` for ``spec``."""
     if spec.quantize_nf4 or spec.quantize_mode == "nf4":
-        parts.append("load_in_4bit=True")
+        compute_dtype = "bfloat16" if spec.dtype == "auto" else spec.dtype
+        return (
+            "hf",
+            (
+                f"pretrained={spec.repo_or_path},dtype=bfloat16,"
+                "load_in_4bit=True,bnb_4bit_quant_type=nf4,"
+                f"bnb_4bit_use_double_quant=True,bnb_4bit_compute_dtype={compute_dtype}"
+            ),
+        )
     if spec.gguf_file is not None:
-        parts.append(f"gguf_file={spec.gguf_file}")
-    return ",".join(parts)
+        gguf_dtype = "bfloat16" if spec.dtype == "auto" else spec.dtype
+        parts = [
+            f"pretrained={spec.repo_or_path}",
+            f"dtype={gguf_dtype}",
+            f"gguf_file={spec.gguf_file}",
+        ]
+        if tokenizer_repo is not None:
+            parts.append(f"tokenizer={tokenizer_repo}")
+        return ("hf", ",".join(parts))
+    return (default_backend, f"pretrained={spec.repo_or_path},dtype={spec.dtype}")
 
 
-def _build_killswitch_config(*, dry_run: bool) -> E2EKillSwitchConfig | None:
+def _reset_cuda_peak_memory() -> None:
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+        torch.cuda.reset_peak_memory_stats()
+
+
+def _build_killswitch_config(
+    *,
+    dry_run: bool,
+    allow_no_killswitch: bool = False,
+) -> E2EKillSwitchConfig | None:
     try:
         return E2EKillSwitchConfig.from_env()
     except ValueError:
@@ -628,8 +681,18 @@ def _build_killswitch_config(*, dry_run: bool) -> E2EKillSwitchConfig | None:
                 project_id="dry-run-project",
                 node_id="dry-run-node",
             )
-        logger.exception("E2E kill-switch environment variables missing in live mode!")
-        return None
+        if allow_no_killswitch:
+            logger.warning(
+                "E2E kill-switch env vars missing; continuing because "
+                "--allow-no-killswitch was explicitly set."
+            )
+            return None
+        msg = (
+            "Missing required E2E kill-switch environment variable(s) in live mode. "
+            "Export E2E_API_KEY, E2E_AUTH_TOKEN, E2E_PROJECT_ID, and E2E_NODE_ID, "
+            "or pass --allow-no-killswitch explicitly."
+        )
+        raise ValueError(msg) from None
 
 
 def _run_smoke_item_quant_specs(*, dry_run: bool) -> dict[str, object]:
@@ -706,49 +769,134 @@ def _run_smoke_item_final_norm_degeneracy(seed: int) -> dict[str, object]:
     }
 
 
-def _run_smoke_item_fd_ulp_sweep() -> dict[str, object]:
-    d_model = 512
-    probes = 4
-    gen = torch.Generator(device="cuda").manual_seed(0)
-    layer = nn.Linear(d_model, d_model, bias=False).to(device="cuda", dtype=torch.bfloat16).eval()
-    with torch.no_grad():
-        init_w = torch.randn((d_model, d_model), device="cuda", generator=gen, dtype=torch.float32)
-        layer.weight.copy_((init_w * (d_model**-0.5)).to(dtype=torch.bfloat16))
-    x = torch.randn((2, d_model), device="cuda", generator=gen, dtype=torch.bfloat16)
-    raw_basis = torch.randn((d_model, probes), device="cuda", generator=gen, dtype=torch.float32)
-    basis_norm = raw_basis.pow(2).sum(dim=0, keepdim=True).sqrt().clamp_min(1e-8)
-    basis = raw_basis / basis_norm
+def _extract_module_by_name(model: nn.Module, layer_name: str) -> nn.Module:
+    named = dict(cast("Iterable[tuple[str, nn.Module]]", model.named_modules()))
+    if layer_name not in named:
+        msg = f"Discovered layer {layer_name!r} missing from model.named_modules()."
+        raise KeyError(msg)
+    return named[layer_name]
+
+
+def _sweep_layer_fd_multipliers(  # noqa: PLR0913
+    model: nn.Module,
+    layer_name: str,
+    x_input: torch.Tensor,
+    basis: torch.Tensor,
+    *,
+    model_dtype: torch.dtype,
+    d_model: int,
+    probes: int,
+) -> dict[str, float]:
+    target_mod = _extract_module_by_name(model, layer_name)
+    captured: list[torch.Tensor] = []
+
+    def _hook(_mod: nn.Module, _inp: object, out: object) -> None:
+        raw: object = cast("tuple[object, ...]", out)[0] if isinstance(out, tuple) else out
+        if not isinstance(raw, torch.Tensor):
+            msg = f"Expected Tensor output from {layer_name!r}, got {type(raw)!r}."
+            raise TypeError(msg)
+        captured.append(raw[:, -1, :] if raw.ndim == 3 else raw)  # noqa: PLR2004
 
     def _layer_fn(inp: torch.Tensor) -> torch.Tensor:
-        return cast("torch.Tensor", layer(inp.to(dtype=torch.bfloat16)))
+        captured.clear()
+        handle = target_mod.register_forward_hook(_hook)
+        try:
+            model(inputs_embeds=inp.to(dtype=model_dtype).unsqueeze(1), use_cache=False)
+        finally:
+            handle.remove()
+        if not captured:
+            msg = f"Forward hook on {layer_name!r} did not capture an output tensor."
+            raise RuntimeError(msg)
+        return captured[0]
 
     exact = compute_tangents(
         _layer_fn,
-        x,
+        x_input,
         basis,
         force_backend="exact_dual_jvp",
     ).tangents.to(torch.float64)
-    rms = float(x.to(torch.float32).pow(2).mean().sqrt().item())
-    errors: dict[str, float] = {}
-    x_f32 = x.to(torch.float32)
     exact_norm = exact.pow(2).sum().sqrt().clamp_min(1e-12)
-    for mult in _FD_SWEEP_MULTIPLIERS:
-        step = ulp_fd_step(d_model, rms, torch.bfloat16) * (mult / 8.0)
-        fd_cols: list[torch.Tensor] = []
-        for idx in range(probes):
-            direction = basis[:, idx].unsqueeze(0)
-            y_pos = _layer_fn(x_f32 + step * direction).to(torch.float64)
-            y_neg = _layer_fn(x_f32 - step * direction).to(torch.float64)
-            fd_cols.append((y_pos - y_neg) / (2.0 * step))
-        approx = torch.stack(fd_cols, dim=-1)
-        rel = float(((approx - exact).pow(2).sum().sqrt() / exact_norm).item())
-        errors[f"{int(mult)}x"] = rel
-    best = min(errors, key=lambda key: errors[key])
-    return {
-        "name": "fd_ulp_sweep",
-        "status": "pass" if errors[best] < 0.05 else "fail",  # noqa: PLR2004
-        "detail": f"best={best} errors={errors}",
-    }
+    rms = float(x_input.to(torch.float32).pow(2).mean().sqrt().item())
+    x_f32 = x_input.to(torch.float32)
+
+    layer_errors: dict[str, float] = {}
+    base_step = FD_REL_STEP * max(rms, MIN_RMS_FLOOR)
+    with torch.no_grad():
+        for mult in _FD_SWEEP_MULTIPLIERS:
+            scaled_ulp = ulp_fd_step(d_model, rms, model_dtype) * (mult / FD_ULP_MULTIPLIER)
+            step = max(base_step, scaled_ulp)
+            fd_cols: list[torch.Tensor] = []
+            for idx in range(probes):
+                direction = basis[:, idx].unsqueeze(0)
+                y_pos = _layer_fn(x_f32 + step * direction).to(torch.float64)
+                y_neg = _layer_fn(x_f32 - step * direction).to(torch.float64)
+                fd_cols.append((y_pos - y_neg) / (2.0 * step))
+            approx = torch.stack(fd_cols, dim=-1)
+            layer_errors[f"{int(mult)}x"] = float(
+                ((approx - exact).pow(2).sum().sqrt() / exact_norm).item()
+            )
+    return layer_errors
+
+
+def run_fd_ulp_sweep(model: nn.Module | None = None) -> dict[str, object]:
+    """Run the 4x/6x/8x FD ULP sweep on discovered layers of a loaded Qwen model."""
+    owns_model = model is None
+    target_model = (
+        load_hf_model(
+            HFModelSpec(repo_or_path=QWEN7B_INSTRUCT_ID, dtype="bfloat16"),
+            task="causal-lm",
+        )
+        if model is None
+        else model
+    )
+    try:
+        target_model.eval()
+        sample_layers = discover_layers(target_model, max_layers=2)
+        first_float_param = next(
+            (param for param in target_model.parameters() if param.is_floating_point()),
+            None,
+        )
+        if first_float_param is None:
+            msg = "Loaded model has no floating-point parameters for FD ULP sweep."
+            raise ValueError(msg)
+        device = first_float_param.device
+        model_dtype = first_float_param.dtype
+        cfg_obj = getattr(target_model, "config", None)
+        d_model = int(getattr(cfg_obj, "hidden_size", 3584))
+        probes = 4
+        gen = torch.Generator(device=device).manual_seed(0)
+        x_input = torch.randn((1, d_model), device=device, generator=gen, dtype=model_dtype)
+        raw_basis = torch.randn(
+            (d_model, probes), device=device, generator=gen, dtype=torch.float32
+        )
+        basis = raw_basis / raw_basis.pow(2).sum(dim=0, keepdim=True).sqrt().clamp_min(1e-8)
+
+        per_layer: dict[str, dict[str, float]] = {}
+        worst_by_mult: dict[str, float] = {f"{int(m)}x": 0.0 for m in _FD_SWEEP_MULTIPLIERS}
+        for layer_name in sample_layers:
+            layer_errs = _sweep_layer_fd_multipliers(
+                target_model,
+                layer_name,
+                x_input,
+                basis,
+                model_dtype=model_dtype,
+                d_model=d_model,
+                probes=probes,
+            )
+            per_layer[layer_name] = layer_errs
+            for key, err in layer_errs.items():
+                worst_by_mult[key] = max(worst_by_mult[key], err)
+
+        best = min(worst_by_mult, key=lambda key: worst_by_mult[key])
+        return {
+            "name": "fd_ulp_sweep",
+            "status": "pass" if worst_by_mult[best] < 0.05 else "fail",  # noqa: PLR2004
+            "detail": f"best={best} worst={worst_by_mult} layers={per_layer}",
+        }
+    finally:
+        if owns_model:
+            del target_model
+            _reset_cuda_peak_memory()
 
 
 def _run_smoke_item_triton_and_bench(out_dir: Path) -> dict[str, object]:
@@ -852,14 +1000,14 @@ def run_smoke_check(
         )
         overall_ok = False
     else:
-        runners: list[tuple[str, Callable[[], dict[str, object]]]] = [
+        live_runners: list[tuple[str, Callable[[], dict[str, object]]]] = [
             ("qwen2_rmsnorm_dual_jvp", _run_smoke_item_rmsnorm_dual_jvp),
             ("apply_final_norm_degeneracy", lambda: _run_smoke_item_final_norm_degeneracy(seed)),
-            ("fd_ulp_sweep", _run_smoke_item_fd_ulp_sweep),
+            ("fd_ulp_sweep", run_fd_ulp_sweep),
             ("cuda_triton_tests_and_bench", lambda: _run_smoke_item_triton_and_bench(out_dir)),
             ("lm_eval_limit8_sanity", lambda: _run_smoke_item_lm_eval(out_dir, eval_bin)),
         ]
-        for check_name, runner in runners:
+        for check_name, runner in live_runners:
             try:
                 checks.append(runner())
             except Exception as exc:  # noqa: BLE001
@@ -941,26 +1089,40 @@ def _eval_and_write_live_record(
         transformers_mod = importlib.import_module("transformers")
         auto_tok = cast("object", getattr(transformers_mod, "AutoTokenizer"))  # noqa: B009
         tok_loader = cast("Callable[..., object]", getattr(auto_tok, "from_pretrained"))  # noqa: B009
-        from manifolddiff.hf_adapter import load_hf_model  # noqa: PLC0415
 
+        _reset_cuda_peak_memory()
         model_b = load_hf_model(spec.model_b, task="causal-lm")
-        tok = tok_loader(
-            spec.model_b.repo_or_path,
-            revision=spec.model_b.revision,
-            trust_remote_code=False,
-        )
-        ppl_val = compute_wikitext2_ppl(model_b, tok)
-        vram_gb = measure_cuda_vram_gb()
-        del model_b
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        try:
+            tok_repo = (
+                spec.model_a.repo_or_path
+                if spec.model_b.gguf_file is not None
+                else spec.model_b.repo_or_path
+            )
+            tok_rev = (
+                spec.model_a.revision
+                if spec.model_b.gguf_file is not None
+                else spec.model_b.revision
+            )
+            tok = tok_loader(tok_repo, revision=tok_rev, trust_remote_code=False)
+            ppl_val = compute_wikitext2_ppl(model_b, tok)
+            vram_gb = measure_cuda_vram_gb()
+        finally:
+            del model_b
+            _reset_cuda_peak_memory()
 
+        resolved_backend, model_args = resolve_lm_eval_backend_and_args(
+            spec.model_b,
+            tokenizer_repo=(
+                spec.model_a.repo_or_path if spec.model_b.gguf_file is not None else None
+            ),
+            default_backend=model_backend,
+        )
         scores = run_lm_eval(
-            model_args=_live_model_args(spec.model_b),
+            model_args=model_args,
             output_dir=evals_dir / f"raw_{spec.study_id}",
             tasks=("gsm8k", "humaneval"),
             eval_bin=eval_bin,
-            model_backend=model_backend,
+            model_backend=resolved_backend,
             dry_run=False,
         )
         gsm_val = scores.gsm8k_acc
@@ -990,25 +1152,30 @@ def _eval_and_write_anchor(evals_dir: Path, *, eval_bin: str, model_backend: str
     transformers_mod = importlib.import_module("transformers")
     auto_tok = cast("object", getattr(transformers_mod, "AutoTokenizer"))  # noqa: B009
     tok_loader = cast("Callable[..., object]", getattr(auto_tok, "from_pretrained"))  # noqa: B009
-    from manifolddiff.hf_adapter import load_hf_model  # noqa: PLC0415
 
     anchor_spec = HFModelSpec(repo_or_path=QWEN7B_INSTRUCT_ID, dtype="bfloat16")
+    _reset_cuda_peak_memory()
     model = load_hf_model(anchor_spec, task="causal-lm")
-    tok = tok_loader(
-        anchor_spec.repo_or_path, revision=anchor_spec.revision, trust_remote_code=False
-    )
-    ppl_val = compute_wikitext2_ppl(model, tok)
-    vram_gb = measure_cuda_vram_gb()
-    del model
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
+    try:
+        tok = tok_loader(
+            anchor_spec.repo_or_path, revision=anchor_spec.revision, trust_remote_code=False
+        )
+        ppl_val = compute_wikitext2_ppl(model, tok)
+        vram_gb = measure_cuda_vram_gb()
+    finally:
+        del model
+        _reset_cuda_peak_memory()
 
+    resolved_backend, model_args = resolve_lm_eval_backend_and_args(
+        anchor_spec,
+        default_backend=model_backend,
+    )
     scores = run_lm_eval(
-        model_args=_live_model_args(anchor_spec),
+        model_args=model_args,
         output_dir=evals_dir / "raw_anchor",
         tasks=("gsm8k", "humaneval"),
         eval_bin=eval_bin,
-        model_backend=model_backend,
+        model_backend=resolved_backend,
         dry_run=False,
     )
     write_eval_record(
@@ -1058,6 +1225,7 @@ class V030RunOptions:
     r2_prefix: str | None = None
     hf_repo: str | None = None
     allow_poweroff_fallback: bool = True
+    allow_no_killswitch: bool = False
     probes: int = _DEFAULT_PROBES
     samples: int = _DEFAULT_SAMPLES
     max_layers: int = _DEFAULT_MAX_LAYERS
@@ -1077,6 +1245,7 @@ def run_v030_batch(  # noqa: C901, PLR0912, PLR0913, PLR0915
     skip_eval: bool = False,
     skip_prune: bool = False,
     allow_poweroff_fallback: bool = True,
+    allow_no_killswitch: bool = False,
     options: V030RunOptions | None = None,
 ) -> V030BatchSummary:
     """Execute v0.3.0 Track 1 + Track 2 studies with atomic resume, pruning, and watchdog."""
@@ -1092,6 +1261,7 @@ def run_v030_batch(  # noqa: C901, PLR0912, PLR0913, PLR0915
             skip_eval=skip_eval,
             skip_prune=skip_prune,
             allow_poweroff_fallback=allow_poweroff_fallback,
+            allow_no_killswitch=allow_no_killswitch,
         )
     )
     unknown = [sid for sid in study_ids if sid not in _STUDY_BY_ID]
@@ -1109,7 +1279,10 @@ def run_v030_batch(  # noqa: C901, PLR0912, PLR0913, PLR0915
     cache_dir.mkdir(parents=True, exist_ok=True)
 
     anchor_cache_npz = cache_dir / "qwen7b_instruct_bf16.npz"
-    ks_cfg = _build_killswitch_config(dry_run=dry_run)
+    ks_cfg = _build_killswitch_config(
+        dry_run=dry_run,
+        allow_no_killswitch=opts.allow_no_killswitch,
+    )
     completed_studies: list[str] = []
     skipped_studies: list[str] = []
     preempted = False
@@ -1127,13 +1300,17 @@ def run_v030_batch(  # noqa: C901, PLR0912, PLR0913, PLR0915
     ) as watchdog:
         try:
             completed_dirs: list[Path] = []
+            require_eval_record = not dry_run and not opts.skip_eval
             for idx, spec in enumerate(selected_specs):
                 if watchdog.expired or watchdog.preempted:
                     preempted = True
                     break
 
                 study_dir = reports_root / spec.study_id
-                if _is_study_completed(study_dir, spec.study_id):
+                eval_record_path = (
+                    evals_dir / f"{spec.study_id}.json" if require_eval_record else None
+                )
+                if _is_study_completed(study_dir, spec.study_id, eval_record_path=eval_record_path):
                     logger.info("Skipping completed study %s.", spec.study_id)
                     skipped_studies.append(spec.study_id)
                     completed_dirs.append(study_dir)
@@ -1165,11 +1342,8 @@ def run_v030_batch(  # noqa: C901, PLR0912, PLR0913, PLR0915
                     )
 
                 write_report_parquet(report, study_dir)
-                _write_completion_marker(study_dir, spec.study_id, dry_run=dry_run)
-                completed_studies.append(spec.study_id)
-                completed_dirs.append(study_dir)
 
-                if not dry_run and not opts.skip_eval:
+                if require_eval_record:
                     if spec.track == 1:
                         _eval_and_write_anchor(
                             evals_dir,
@@ -1182,6 +1356,10 @@ def run_v030_batch(  # noqa: C901, PLR0912, PLR0913, PLR0915
                         eval_bin=opts.eval_bin,
                         model_backend=opts.model_backend,
                     )
+
+                _write_completion_marker(study_dir, spec.study_id, dry_run=dry_run)
+                completed_studies.append(spec.study_id)
+                completed_dirs.append(study_dir)
 
                 if not dry_run and not opts.skip_prune:
                     still_needed = _repos_needed_after(
@@ -1267,6 +1445,7 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--hf-repo", type=str, default=None)
     parser.add_argument("--gpu-label", type=str, default=None)
     parser.add_argument("--no-poweroff-fallback", action="store_true")
+    parser.add_argument("--allow-no-killswitch", action="store_true")
     parser.add_argument("--probes", type=int, default=_DEFAULT_PROBES)
     parser.add_argument("--samples", type=int, default=_DEFAULT_SAMPLES)
     parser.add_argument("--max-layers", type=int, default=_DEFAULT_MAX_LAYERS)
@@ -1305,6 +1484,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         r2_prefix=args.r2_prefix,
         hf_repo=args.hf_repo,
         allow_poweroff_fallback=not bool(args.no_poweroff_fallback),
+        allow_no_killswitch=bool(args.allow_no_killswitch),
         probes=int(args.probes),
         samples=int(args.samples),
         max_layers=int(args.max_layers),
