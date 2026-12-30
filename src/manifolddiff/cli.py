@@ -17,13 +17,20 @@ from rich.table import Table
 
 from manifolddiff import __version__
 from manifolddiff.api import BaselineMode, DemoStudyName, run_demo_study
-from manifolddiff.hf_adapter import AdapterEngineMode, HFModelSpec, diff_hf_models
+from manifolddiff.hf_adapter import (
+    AdapterEngineMode,
+    DTypeName,
+    HFModelSpec,
+    QuantizeMode,
+    diff_hf_models,
+)
 from manifolddiff.io.atlas_builder import (
     MAX_STATIC_ASSET_BYTES,
     AssetSizeLimitError,
     build_atlas_bundle,
 )
 from manifolddiff.io.html_report import write_html_report
+from manifolddiff.io.local_viewer import serve_atlas_local
 from manifolddiff.io.parquet_io import (
     read_report_json,
     read_report_parquet,
@@ -74,6 +81,16 @@ class QuantizeChoice(StrEnum):
 
     NONE = "none"
     NF4 = "nf4"
+    AUTO_PREQUANT = "auto-prequant"
+
+
+class DTypeChoice(StrEnum):
+    """Supported floating-point load dtypes for Hugging Face models."""
+
+    AUTO = "auto"
+    BFLOAT16 = "bfloat16"
+    FLOAT16 = "float16"
+    FLOAT32 = "float32"
 
 
 class BaselineChoice(StrEnum):
@@ -211,9 +228,31 @@ def diff_command(  # noqa: PLR0913
         typer.Option(
             "--quantize-b",
             case_sensitive=False,
-            help="Optional quantization mode for model_b: none or nf4.",
+            help="Optional quantization mode for model_b: none, nf4, or auto-prequant.",
         ),
     ] = QuantizeChoice.NONE,
+    gguf_file_a: Annotated[
+        str | None,
+        typer.Option(
+            "--gguf-file-a",
+            help="Optional GGUF filename within MODEL_A repo or directory.",
+        ),
+    ] = None,
+    gguf_file_b: Annotated[
+        str | None,
+        typer.Option(
+            "--gguf-file-b",
+            help="Optional GGUF filename within MODEL_B repo or directory.",
+        ),
+    ] = None,
+    dtype: Annotated[
+        DTypeChoice,
+        typer.Option(
+            "--dtype",
+            case_sensitive=False,
+            help="Model load dtype: auto, bfloat16, float16, or float32.",
+        ),
+    ] = DTypeChoice.BFLOAT16,
     allow_unsafe_pickle: Annotated[
         bool,
         typer.Option(
@@ -268,6 +307,37 @@ def diff_command(  # noqa: PLR0913
         bool,
         typer.Option("--html", help="Also emit a zero-CDN self-contained report.html."),
     ] = False,
+    apply_final_norm: Annotated[
+        bool,
+        typer.Option(
+            "--apply-final-norm/--no-apply-final-norm",
+            help="Apply final RMSNorm/LayerNorm in statistical (Logit-Lens) mode.",
+        ),
+    ] = True,
+    sequential: Annotated[
+        bool,
+        typer.Option(
+            "--sequential",
+            help="Load and extract Model A and Model B sequentially to halve peak VRAM.",
+        ),
+    ] = False,
+    prompts_file: Annotated[
+        Path | None,
+        typer.Option(
+            "--prompts-file",
+            exists=True,
+            dir_okay=False,
+            readable=True,
+            help="Optional .txt or .jsonl file of calibration prompts for CausalLM runs.",
+        ),
+    ] = None,
+    cache_model_a: Annotated[
+        Path | None,
+        typer.Option(
+            "--cache-model-a",
+            help="Optional .npz path to save or reuse Model A extracted geometry.",
+        ),
+    ] = None,
     fail_on_msa_distance: Annotated[
         float | None,
         typer.Option(
@@ -277,6 +347,13 @@ def diff_command(  # noqa: PLR0913
             help="Exit with code 2 if max layer msa_distance exceeds this threshold.",
         ),
     ] = None,
+    open_atlas: Annotated[
+        bool,
+        typer.Option(
+            "--open",
+            help="Serve the generated report in the local loopback 3D Atlas viewer.",
+        ),
+    ] = False,
 ) -> None:
     """Run an intrinsic geometry diff and write Schema v1.0 Parquet/JSON artifacts."""
     if (model_a is None) != (model_b is None):
@@ -302,11 +379,35 @@ def diff_command(  # noqa: PLR0913
                 trust_remote_code=trust_remote_code,
                 allow_unsafe_pickle=allow_unsafe_pickle,
             )
-            spec_a = HFModelSpec(repo_or_path=model_a, policy=policy)
+            selected_dtype: DTypeName = (
+                "auto"
+                if dtype is DTypeChoice.AUTO
+                else "float16"
+                if dtype is DTypeChoice.FLOAT16
+                else "float32"
+                if dtype is DTypeChoice.FLOAT32
+                else "bfloat16"
+            )
+            selected_quant_mode: QuantizeMode = (
+                "nf4"
+                if quantize_b is QuantizeChoice.NF4
+                else "auto-prequant"
+                if quantize_b is QuantizeChoice.AUTO_PREQUANT
+                else "none"
+            )
+            spec_a = HFModelSpec(
+                repo_or_path=model_a,
+                gguf_file=gguf_file_a,
+                dtype=selected_dtype,
+                policy=policy,
+            )
             spec_b = HFModelSpec(
                 repo_or_path=model_b,
                 lora_adapter=lora_b,
                 quantize_nf4=quantize_b is QuantizeChoice.NF4,
+                quantize_mode=selected_quant_mode,
+                gguf_file=gguf_file_b,
+                dtype=selected_dtype,
                 policy=policy,
             )
             engine_mode: AdapterEngineMode = (
@@ -317,30 +418,29 @@ def diff_command(  # noqa: PLR0913
                 else "auto"
             )
             resolved_probes = 8 if probes is None else probes
-            if baseline_mode == "all":
-                report = diff_hf_models(
-                    spec_a,
-                    spec_b,
-                    engine=engine_mode,
-                    layer_names=parsed_layers,
-                    probes=resolved_probes,
-                    samples=samples,
-                    seed=seed,
-                    damping_eps=damping,
-                )
-            else:
-                report = diff_hf_models(
-                    spec_a,
-                    spec_b,
-                    engine=engine_mode,
-                    layer_names=parsed_layers,
-                    probes=resolved_probes,
-                    samples=samples,
-                    seed=seed,
-                    damping_eps=damping,
-                    baselines=baseline_mode,
-                )
-        except (ImportError, UnsafeCheckpointError, ValueError, KeyError) as exc:
+            report = diff_hf_models(
+                spec_a,
+                spec_b,
+                engine=engine_mode,
+                layer_names=parsed_layers,
+                probes=resolved_probes,
+                samples=samples,
+                seed=seed,
+                damping_eps=damping,
+                baselines=baseline_mode,
+                apply_final_norm=apply_final_norm,
+                sequential=sequential,
+                prompts_file=prompts_file,
+                cache_model_a=cache_model_a,
+            )
+        except (
+            ImportError,
+            UnsafeCheckpointError,
+            ValueError,
+            TypeError,
+            KeyError,
+            FileNotFoundError,
+        ) as exc:
             _err_console.print(f"ManifoldDiff failed: {exc}")
             raise typer.Exit(code=1) from exc
     else:
@@ -374,13 +474,63 @@ def diff_command(  # noqa: PLR0913
     )
 
     if fail_on_msa_distance is not None:
-        max_msa = report.max_msa_distance()
-        if max_msa > fail_on_msa_distance:
-            _err_console.print(
-                f"CI gate failed: max msa_distance {max_msa:.4f} > "
-                f"threshold {fail_on_msa_distance:.4f}."
-            )
-            raise typer.Exit(code=2)
+        _enforce_msa_gate(report, fail_on_msa_distance)
+
+    if open_atlas:
+        try:
+            serve_atlas_local(out, port=0, open_browser=True)
+        except (FileNotFoundError, ValueError, OSError) as exc:
+            _err_console.print(f"Local Atlas viewer failed: {exc}")
+            raise typer.Exit(code=1) from exc
+
+
+def _enforce_msa_gate(report: DiffReport, threshold: float) -> None:
+    max_msa = report.max_msa_distance()
+    if max_msa > threshold:
+        _err_console.print(
+            f"CI gate failed: max msa_distance {max_msa:.4f} > threshold {threshold:.4f}."
+        )
+        raise typer.Exit(code=2)
+
+
+@app.command("serve")
+def serve_command(
+    report_dir: Annotated[
+        Path,
+        typer.Argument(
+            exists=True,
+            file_okay=False,
+            dir_okay=True,
+            readable=True,
+            help=(
+                "Prebuilt Atlas directory (manifest.json) or raw diff report dir (layers.parquet)."
+            ),
+        ),
+    ],
+    *,
+    port: Annotated[
+        int,
+        typer.Option(
+            "--port",
+            min=0,
+            max=65535,
+            help="Loopback port on 127.0.0.1 (0 picks an ephemeral free port).",
+        ),
+    ] = 0,
+    no_browser: Annotated[
+        bool,
+        typer.Option(
+            "--no-browser",
+            help="Do not open a browser window automatically.",
+        ),
+    ] = False,
+) -> None:
+    """Serve a ManifoldDiff report or Atlas bundle locally on 127.0.0.1."""
+    try:
+        serve_atlas_local(report_dir, port=port, open_browser=not no_browser)
+    except (FileNotFoundError, ValueError, OSError) as exc:
+        _err_console.print(f"Local Atlas viewer failed: {exc}")
+        raise typer.Exit(code=1) from exc
 
 
 def _load_report_file(report_path: Path) -> DiffReport:
@@ -467,13 +617,7 @@ def inspect_report(
         _console.print(table)
 
     if fail_on_msa_distance is not None:
-        max_msa = report.max_msa_distance()
-        if max_msa > fail_on_msa_distance:
-            _err_console.print(
-                f"CI gate failed: max msa_distance {max_msa:.4f} > "
-                f"threshold {fail_on_msa_distance:.4f}."
-            )
-            raise typer.Exit(code=2)
+        _enforce_msa_gate(report, fail_on_msa_distance)
 
 
 @app.command("export")

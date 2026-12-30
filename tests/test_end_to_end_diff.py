@@ -1,13 +1,23 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
+import numpy as np
 import pytest
 import torch
 from torch import nn
 from typer.testing import CliRunner
 
+from manifolddiff import (
+    DEFAULT_CALIBRATION_PROMPTS,
+    compare_extracted_geometries,
+    extract_model_geometry,
+    load_extracted_geometry,
+    load_prompts_file,
+    save_extracted_geometry,
+)
 from manifolddiff.api import DiffConfig, diff_modules
 from manifolddiff.cli import app
 from manifolddiff.io import build_atlas_bundle, read_report_parquet, write_report_parquet
@@ -287,3 +297,129 @@ def test_cli_default_probes_demos_baselines_and_json_inspect(tmp_path: Path) -> 
     res_extra_json = _runner.invoke(app, ["inspect", str(extra_json)])
     assert res_extra_json.exit_code == 1
     assert "Failed to read report" in res_extra_json.output
+
+
+def test_sequential_extraction_and_npz_cache_match_diff_modules(tmp_path: Path) -> None:
+    class _HeterogeneousNet(nn.Module):
+        def __init__(self, seed: int) -> None:
+            super().__init__()
+            gen = torch.Generator().manual_seed(seed)
+            self.stem = nn.Linear(8, 20)
+            self.act = nn.Tanh()
+            self.head = nn.Linear(20, 7)
+            with torch.no_grad():
+                self.stem.weight.normal_(0.0, 0.4, generator=gen)
+                self.stem.bias.zero_()
+                self.head.weight.normal_(0.0, 0.4, generator=gen)
+                self.head.bias.zero_()
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            h = self.act(self.stem(x))
+            return self.head(h)
+
+    gen = torch.Generator().manual_seed(17)
+    model_a = _HeterogeneousNet(seed=1)
+    model_b = _HeterogeneousNet(seed=2)
+    inputs = torch.randn(5, 8, generator=gen, dtype=torch.float64)
+    model_a = model_a.to(torch.float64)
+    model_b = model_b.to(torch.float64)
+
+    cfg = DiffConfig(
+        engine="continuous",
+        probes=4,
+        seed=42,
+        study_id="seq-npz-hetero",
+        title="Sequential NPZ Heterogeneous Test",
+        bootstrap_resamples=40,
+        model_a_id="hetero-a",
+        model_b_id="hetero-b",
+    )
+    layers = ["stem", "head"]
+
+    ref_report = diff_modules(model_a, model_b, inputs, layer_names=layers, config=cfg)
+
+    geo_a = extract_model_geometry(
+        model_a,
+        inputs,
+        layer_names=layers,
+        config=cfg,
+        model_id="hetero-a",
+        model_revision="rev-a",
+        device="cuda:0",
+    )
+    geo_b = extract_model_geometry(
+        model_b,
+        inputs,
+        layer_names=layers,
+        config=cfg,
+        model_id="hetero-b",
+        model_revision="rev-b",
+    )
+    assert geo_a.device == "cuda:0"
+    assert geo_a.pullbacks["stem"].device.type == "cpu"
+    assert geo_a.activations["stem"].shape == (5, 20)
+    assert geo_a.activations["head"].shape == (5, 7)
+
+    cache_path = tmp_path / "cache" / "model_a.npz"
+    saved_npz = save_extracted_geometry(geo_a, cache_path)
+    assert saved_npz.is_file()
+    assert saved_npz.with_name("model_a.meta.json").is_file()
+    with np.load(saved_npz, allow_pickle=False) as npz_data:
+        assert len(npz_data.files) == 4
+
+    loaded_a = load_extracted_geometry(saved_npz)
+    assert loaded_a.device == "cuda:0"
+    assert loaded_a.dtype == geo_a.dtype
+    assert loaded_a.chart_fingerprint == geo_a.chart_fingerprint
+    assert loaded_a.model_id == "hetero-a"
+    assert loaded_a.model_revision == "rev-a"
+
+    seq_report = compare_extracted_geometries(loaded_a, geo_b, config=cfg)
+    assert seq_report.provenance.device == "cuda:0"
+    assert seq_report.provenance.model_a_id == "hetero-a"
+    assert seq_report.provenance.model_a_revision == "rev-a"
+    assert len(seq_report.layers) == len(ref_report.layers)
+    for ref_layer, seq_layer in zip(ref_report.layers, seq_report.layers, strict=True):
+        assert seq_layer.layer_name == ref_layer.layer_name
+        assert seq_layer.msa_distance == pytest.approx(ref_layer.msa_distance, abs=1e-10)
+        assert seq_layer.msa_similarity == pytest.approx(ref_layer.msa_similarity, abs=1e-10)
+        assert seq_layer.hilbert_distance == pytest.approx(ref_layer.hilbert_distance, abs=1e-10)
+        assert seq_layer.cka_linear == pytest.approx(ref_layer.cka_linear, abs=1e-10)
+        assert seq_layer.cka_rbf == pytest.approx(ref_layer.cka_rbf, abs=1e-10)
+        assert seq_layer.rsa_spearman == pytest.approx(ref_layer.rsa_spearman, abs=1e-10)
+        assert seq_layer.divergence_gap == pytest.approx(ref_layer.divergence_gap, abs=1e-10)
+        assert seq_layer.airm_distance == pytest.approx(ref_layer.airm_distance, abs=1e-10)
+        assert seq_layer.log_euclid_distance == pytest.approx(
+            ref_layer.log_euclid_distance, abs=1e-10
+        )
+        assert seq_layer.bures_w_distance == pytest.approx(ref_layer.bures_w_distance, abs=1e-10)
+        assert seq_layer.cond_a == pytest.approx(ref_layer.cond_a, abs=1e-10)
+        assert seq_layer.cond_b == pytest.approx(ref_layer.cond_b, abs=1e-10)
+
+    # Mismatched chart_fingerprint must fail closed.
+    bad_geo_b = replace(geo_b, chart_fingerprint="0" * 64)
+    with pytest.raises(ValueError, match="chart_fingerprint"):
+        compare_extracted_geometries(loaded_a, bad_geo_b, config=cfg)
+
+
+def test_calibration_prompts_invariants_and_loader(tmp_path: Path) -> None:
+    assert len(DEFAULT_CALIBRATION_PROMPTS) == 32
+    forbidden_tokens = ("<|im_start|>", "<|im_end|>", "<|begin_of_text|>", "<|eot_id|>", "[INST]")
+    for prompt in DEFAULT_CALIBRATION_PROMPTS:
+        assert len(prompt.split()) >= 80
+        assert not any(tok in prompt for tok in forbidden_tokens)
+
+    txt_file = tmp_path / "prompts.txt"
+    txt_file.write_text("First prompt text.\n\nSecond prompt text.\n\nThird prompt.\n", "utf-8")
+    assert load_prompts_file(txt_file, max_samples=2) == [
+        "First prompt text.",
+        "Second prompt text.",
+    ]
+
+    jsonl_file = tmp_path / "prompts.jsonl"
+    jsonl_file.write_text(
+        '{"prompt": "Alpha"}\n{"text": "Beta"}\n"Gamma"\n',
+        encoding="utf-8",
+    )
+    assert load_prompts_file(jsonl_file, max_samples=2) == ["Alpha", "Beta"]
+    assert load_prompts_file(jsonl_file, max_samples=5) == ["Alpha", "Beta", "Gamma"]

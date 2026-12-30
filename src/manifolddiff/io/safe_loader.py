@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import importlib
+import re
 import warnings
 from dataclasses import dataclass
+from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, Final, cast
 
 import torch
@@ -16,6 +18,35 @@ UNSAFE_PICKLE_SUFFIXES: Final[frozenset[str]] = frozenset(
     {".pt", ".pth", ".bin", ".ckpt", ".pkl", ".pickle"}
 )
 SAFETENSORS_SUFFIXES: Final[frozenset[str]] = frozenset({".safetensors"})
+GGUF_SUFFIXES: Final[frozenset[str]] = frozenset({".gguf"})
+_WINDOWS_DRIVE_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z]:")
+
+
+def validate_gguf_filename(name: str) -> str:
+    """Validate a relative POSIX ``.gguf`` filename, rejecting path traversal and URLs."""
+    if not name or not name.strip():
+        msg = "gguf_file must be a non-empty relative .gguf filename."
+        raise UnsafeCheckpointError(msg)
+    if name != name.strip() or any(ch in name for ch in ("\x00", "\r", "\n")):
+        msg = f"Unsafe gguf_file {name!r}: control characters or surrounding whitespace rejected."
+        raise UnsafeCheckpointError(msg)
+    if "\\" in name or "://" in name:
+        msg = f"Unsafe gguf_file {name!r}: backslashes and URL schemes are rejected."
+        raise UnsafeCheckpointError(msg)
+    if name.startswith(("/", "~")) or name.endswith("/") or _WINDOWS_DRIVE_RE.match(name):
+        msg = (
+            f"Unsafe gguf_file {name!r}: absolute paths, drive letters, and trailing '/' rejected."
+        )
+        raise UnsafeCheckpointError(msg)
+
+    pure = PurePosixPath(name)
+    if pure.is_absolute() or ".." in pure.parts:
+        msg = f"Unsafe gguf_file {name!r}: path traversal ('..') or absolute path rejected."
+        raise UnsafeCheckpointError(msg)
+    if pure.suffix.lower() != ".gguf" or pure.name.lower() == ".gguf" or pure.name in ("", "."):
+        msg = f"Unsafe gguf_file {name!r}: filename must end with a non-empty '.gguf' stem."
+        raise UnsafeCheckpointError(msg)
+    return pure.as_posix()
 
 
 class UnsafeCheckpointError(ValueError):
@@ -72,6 +103,14 @@ def validate_checkpoint_path(path: Path, policy: SafeLoadPolicy) -> None:
         _validate_symlink_target(path, policy)
 
     suffix = path.suffix.lower()
+    resolved_suffix = path.resolve(strict=False).suffix.lower()
+
+    if suffix in GGUF_SUFFIXES or resolved_suffix in GGUF_SUFFIXES:
+        msg = (
+            f"Refusing GGUF checkpoint {path.name!r} via safe checkpoint loader; "
+            "use HFModelSpec(gguf_file=...) with transformers/gguf instead."
+        )
+        raise UnsafeCheckpointError(msg)
 
     if policy.trust_remote_code:
         warnings.warn(
@@ -151,6 +190,14 @@ def safe_load_state_dict(
     """Safely load a tensor ``state_dict`` from ``path`` according to ``policy``."""
     active_policy = policy if policy is not None else SafeLoadPolicy()
     validate_checkpoint_path(path, active_policy)
+
+    resolved_suffix = path.resolve(strict=False).suffix.lower()
+    if path.suffix.lower() in GGUF_SUFFIXES or resolved_suffix in GGUF_SUFFIXES:
+        msg = (
+            f"Refusing to deserialize GGUF checkpoint {path.name!r} via safe_load_state_dict; "
+            "use HFModelSpec(gguf_file=...) with transformers/gguf instead."
+        )
+        raise UnsafeCheckpointError(msg)
 
     if not path.exists():
         msg = f"Checkpoint file not found: {path}"

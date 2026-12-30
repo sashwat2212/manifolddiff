@@ -1,6 +1,15 @@
 # syntax=docker/dockerfile:1.7
 
 ARG PYTHON_IMAGE=python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
+ARG NODE_IMAGE=node:22-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e
+
+FROM ${NODE_IMAGE} AS ui-builder
+
+WORKDIR /ui
+COPY ui/package.json ui/package-lock.json ./
+RUN npm ci
+COPY ui ./
+RUN npm run build
 
 FROM ${PYTHON_IMAGE} AS builder
 
@@ -17,6 +26,11 @@ COPY pyproject.toml uv.lock README.md LICENSE ./
 RUN uv sync --frozen --no-dev --no-install-project
 
 COPY src ./src
+COPY scripts/sync_ui_wheel.py ./scripts/sync_ui_wheel.py
+COPY --from=ui-builder /ui/dist ./ui/dist
+RUN python3 scripts/sync_ui_wheel.py \
+    && python3 scripts/sync_ui_wheel.py --check \
+    && rm -rf ./ui/dist ./scripts
 RUN uv sync --frozen --no-dev --no-editable
 
 FROM ${PYTHON_IMAGE} AS runtime

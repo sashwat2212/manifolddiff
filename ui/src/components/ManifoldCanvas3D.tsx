@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { Grid, Pause, Play, RotateCcw } from 'lucide-react';
 import { paletteGradientCss, samplePaletteRGBNormalized } from '../lib/colorScales';
@@ -13,6 +13,10 @@ import { FallbackHeatmap2D } from './FallbackHeatmap2D';
 import { Button } from './ui/Button';
 import { Panel, PanelHeader } from './ui/Panel';
 import { SegmentedControl } from './ui/SegmentedControl';
+
+export interface ManifoldCanvas3DHandle {
+  capturePng(): string | null;
+}
 
 interface ManifoldCanvas3DProps {
   mesh: UnpackedMesh;
@@ -89,16 +93,20 @@ function sampleLinear(data: Float32Array, u: number): number {
   return (data[i0] ?? 0) + ((data[i1] ?? 0) - (data[i0] ?? 0)) * frac;
 }
 
-export function ManifoldCanvas3D({
-  mesh,
-  layers,
-  selectedLayerIdx,
-  viewMode,
-  palette,
-  theme,
-  onSelectLayer,
-  onViewModeChange,
-}: ManifoldCanvas3DProps) {
+export const ManifoldCanvas3D = forwardRef<ManifoldCanvas3DHandle, ManifoldCanvas3DProps>(
+  function ManifoldCanvas3D(
+    {
+      mesh,
+      layers,
+      selectedLayerIdx,
+      viewMode,
+      palette,
+      theme,
+      onSelectLayer,
+      onViewModeChange,
+    },
+    ref,
+  ) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [webglSupported] = useState<boolean>(() => detectWebGL2());
   const [force2DFallback, setForce2DFallback] = useState<boolean>(false);
@@ -115,6 +123,15 @@ export function ManifoldCanvas3D({
   const reducedMotionRef = useRef<boolean>(reducedMotion);
   const onSelectLayerRef = useRef(onSelectLayer);
   const resetCameraFnRef = useRef<(() => void) | null>(null);
+  const captureFnRef = useRef<(() => string | null) | null>(null);
+
+  useImperativeHandle(
+    ref,
+    () => ({
+      capturePng: () => captureFnRef.current?.() ?? null,
+    }),
+    [],
+  );
 
   useEffect(() => {
     targetMorphRef.current = viewMode === 'msa' ? 1 : 0;
@@ -324,6 +341,35 @@ export function ManifoldCanvas3D({
       planeMat.opacity = isDark ? 0.08 : 0.1;
     };
 
+    const applyPaperExportTheme = () => {
+      renderer.setClearColor(0xf6f3ed, 1);
+      scene.fog = new THREE.FogExp2(0xf6f3ed, 0.014);
+      darkGrid.visible = false;
+      lightGrid.visible = true;
+      wireMat.color.setHex(0x161614);
+      wireMat.opacity = 0.09;
+      sliceMat.color.setHex(0xb93824);
+      planeMat.color.setHex(0xb93824);
+      planeMat.opacity = 0.1;
+    };
+
+    captureFnRef.current = () => {
+      try {
+        applyPaperExportTheme();
+        renderer.render(scene, camera);
+        return renderer.domElement.toDataURL('image/png');
+      } catch {
+        return null;
+      } finally {
+        applySceneTheme(themeRef.current);
+        try {
+          renderer.render(scene, camera);
+        } catch {
+          // Context lost during restore render; keep catch fallback return value
+        }
+      }
+    };
+
     let lastPalette: ColorPalette | null = null;
     let lastTheme: ThemeMode | null = null;
     let lastRenderedMorph = -1;
@@ -512,6 +558,7 @@ export function ManifoldCanvas3D({
         // Ignore if context was already lost
       }
       renderer.dispose();
+      captureFnRef.current = null;
       resetCameraFnRef.current = null;
     };
   }, [mesh, use2D]);
@@ -686,4 +733,6 @@ export function ManifoldCanvas3D({
       </div>
     </Panel>
   );
-}
+});
+
+ManifoldCanvas3D.displayName = 'ManifoldCanvas3D';

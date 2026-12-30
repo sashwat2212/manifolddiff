@@ -13,6 +13,7 @@ from manifolddiff.io.safe_loader import (
     hf_load_kwargs,
     safe_load_state_dict,
     validate_checkpoint_path,
+    validate_gguf_filename,
 )
 
 if TYPE_CHECKING:
@@ -158,3 +159,62 @@ def test_safe_load_state_dict_safetensors_branch(
 def test_safe_load_state_dict_missing_file(tmp_path: Path) -> None:
     with pytest.raises(FileNotFoundError):
         safe_load_state_dict(tmp_path / "missing.safetensors")
+
+
+@pytest.mark.parametrize(
+    "bad_name",
+    [
+        "",
+        "   ",
+        "../evil.gguf",
+        "sub/../evil.gguf",
+        "/abs.gguf",
+        "~/home.gguf",
+        "C:/win.gguf",
+        "C:win.gguf",
+        "http://x.gguf",
+        "https://example.com/model.gguf",
+        "sub\\evil.gguf",
+        "evil\x00.gguf",
+        "evil\n.gguf",
+        "model.safetensors",
+        "model.gguf/",
+        ".gguf",
+    ],
+)
+def test_validate_gguf_filename_rejects_traversal_and_bad_names(bad_name: str) -> None:
+    with pytest.raises(UnsafeCheckpointError):
+        validate_gguf_filename(bad_name)
+
+
+def test_validate_gguf_filename_accepts_safe_relative_names() -> None:
+    assert validate_gguf_filename("Qwen2.5-7B-Instruct-Q4_K_M.gguf") == (
+        "Qwen2.5-7B-Instruct-Q4_K_M.gguf"
+    )
+    assert validate_gguf_filename("Q4_K_M/model-00001-of-00002.gguf") == (
+        "Q4_K_M/model-00001-of-00002.gguf"
+    )
+    assert validate_gguf_filename("./model.gguf") == "model.gguf"
+
+
+def test_safe_load_state_dict_rejects_gguf_even_with_override(tmp_path: Path) -> None:
+    gguf_path = tmp_path / "model.gguf"
+    gguf_path.write_bytes(b"GGUFplaceholder")
+
+    with pytest.raises(UnsafeCheckpointError):
+        safe_load_state_dict(gguf_path)
+
+    permissive = SafeLoadPolicy(use_safetensors=False, allow_unsafe_pickle=True)
+    with pytest.raises(UnsafeCheckpointError, match="GGUF"):
+        safe_load_state_dict(gguf_path, policy=permissive)
+
+
+def test_safe_load_state_dict_rejects_same_dir_gguf_symlink_alias(tmp_path: Path) -> None:
+    real_gguf = tmp_path / "real.gguf"
+    real_gguf.write_bytes(b"GGUFplaceholder")
+    alias = tmp_path / "alias.bin"
+    alias.symlink_to(real_gguf)
+
+    permissive = SafeLoadPolicy(use_safetensors=False, allow_unsafe_pickle=True)
+    with pytest.raises(UnsafeCheckpointError, match="GGUF"):
+        safe_load_state_dict(alias, policy=permissive)

@@ -39,6 +39,37 @@ class Block(nn.Module):
         return x + self.fc2(torch.nn.functional.gelu(self.fc1(self.norm(x))))
 
 
+class RMSNormSwiGLU(nn.Module):
+    """RMSNorm + SwiGLU block used for high-dim bf16 internal-downcast null control."""
+
+    def __init__(self, d: int, d_ff: int = 256, seed: int = 0) -> None:
+        super().__init__()
+        gen = torch.Generator().manual_seed(seed)
+        self.norm = nn.RMSNorm(d)
+        self.gate = nn.Linear(d, d_ff, bias=False)
+        self.up = nn.Linear(d, d_ff, bias=False)
+        self.down = nn.Linear(d_ff, d, bias=False)
+        with torch.no_grad():
+            self.gate.weight.normal_(0.0, d**-0.5, generator=gen)
+            self.up.weight.normal_(0.0, d**-0.5, generator=gen)
+            self.down.weight.normal_(0.0, d_ff**-0.5, generator=gen)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        h = self.norm(x)
+        return self.down(torch.nn.functional.silu(self.gate(h)) * self.up(h))
+
+
+class DowncastBF16Wrapper(nn.Module):
+    """Wraps a bfloat16 module while accepting float32 inputs (mimicking Linear4bit)."""
+
+    def __init__(self, inner: nn.Module) -> None:
+        super().__init__()
+        self.inner = inner.to(torch.bfloat16)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.inner(x.to(torch.bfloat16))
+
+
 class TinyLM(nn.Module):
     """Small residual stack used as the controlled test model."""
 
@@ -116,6 +147,43 @@ def _run(  # noqa: PLR0913
         sum(ckas) / len(ckas),
         [round(d, 4) for d in dists],
         _top_prob(model_a, head_a, x) if report_top_prob else None,
+    )
+
+
+def _run_bf16_downcast_row() -> Row:
+    """Compare fp32 RMSNorm+SwiGLU against an internal fp32->bf16 downcast at d=3584."""
+    d_large = 3584
+    g_large = torch.Generator().manual_seed(314)
+    block_f32 = RMSNormSwiGLU(d_large, d_ff=512, seed=314).eval()
+    block_bf_copy = copy.deepcopy(block_f32).eval()
+    downcast_b = DowncastBF16Wrapper(block_bf_copy).eval()
+    head_large = torch.randn(1024, d_large, generator=g_large) * 0.05
+    x_large = torch.randn(4, d_large, generator=g_large, dtype=torch.float32)
+    rep_downcast = diff_modules(
+        block_f32,
+        downcast_b,
+        x_large,
+        [""],
+        DiffConfig(
+            engine="statistical",
+            probes=16,
+            seed=42,
+            audit_fd=True,
+            study_id="B d=3584 fp32->bf16 downcast",
+        ),
+        lm_head_a=head_large,
+        lm_head_b=head_large,
+        is_quantized_b=True,
+    )
+    large_dists = [lr.msa_distance for lr in rep_downcast.layers]
+    large_ckas = [lr.cka_linear for lr in rep_downcast.layers]
+    return Row(
+        "B d=3584 fp32->bf16 downcast (B central-FD)",
+        sum(large_dists) / len(large_dists),
+        max(large_dists),
+        sum(large_ckas) / len(large_ckas),
+        [round(d, 4) for d in large_dists],
+        _top_prob(block_f32, head_large, x_large),
     )
 
 
@@ -211,6 +279,7 @@ def main() -> None:
     rows.append(
         _run("B bf16 noise 1e-2 (B central-FD)", (base_bf, noisy_bf), hbf, xb, quant_b=True)
     )
+    rows.append(_run_bf16_downcast_row())
 
     print(f"{'case':56s} {'mean d_SR':>10s} {'max d_SR':>9s} {'mean CKA':>9s} {'top p':>6s}")
     for r in rows:

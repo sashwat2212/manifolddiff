@@ -42,4 +42,37 @@ describe('urlState deep-link parser & permalink builder', () => {
       'https://atlas.manifolddiff.dev/?study=qwen3b-bf16-vs-nf4&layer=3&view=msa',
     );
   });
+
+  it('parses and preserves ?tab=leaderboard across permalink round-trips', () => {
+    const parsed = parseAtlasUrlState('?tab=leaderboard&study=qwen7b-bf16-vs-nf4&layer=5&view=cka', '/');
+    expect(parsed).toEqual({
+      studyId: 'qwen7b-bf16-vs-nf4',
+      layerIdx: 5,
+      view: 'cka',
+      tab: 'leaderboard',
+    });
+
+    const invalidTab = parseAtlasUrlState('?tab=settings', '/');
+    expect(invalidTab).toEqual({});
+
+    const link = buildAtlasPermalink('https://atlas.manifolddiff.dev', '/', {
+      studyId: 'qwen7b-bf16-vs-nf4',
+      layerIdx: 5,
+      view: 'cka',
+      tab: 'leaderboard',
+    });
+    expect(link).toBe(
+      'https://atlas.manifolddiff.dev/?study=qwen7b-bf16-vs-nf4&layer=5&view=cka&tab=leaderboard',
+    );
+
+    const explorerLink = buildAtlasPermalink('https://atlas.manifolddiff.dev', '/', {
+      studyId: 'qwen7b-bf16-vs-nf4',
+      layerIdx: 5,
+      view: 'msa',
+      tab: 'explorer',
+    });
+    expect(explorerLink).toBe(
+      'https://atlas.manifolddiff.dev/?study=qwen7b-bf16-vs-nf4&layer=5&view=msa',
+    );
+  });
 });

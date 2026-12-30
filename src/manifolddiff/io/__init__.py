@@ -13,6 +13,15 @@ from manifolddiff.io.atlas_builder import (
     unpack_mesh_bin,
 )
 from manifolddiff.io.html_report import render_html_report, write_html_report
+from manifolddiff.io.local_viewer import (
+    LOCAL_ATLAS_CSP,
+    LocalResponse,
+    local_atlas_server,
+    prepare_atlas_data_root,
+    resolve_local_request,
+    resolve_ui_root,
+    serve_atlas_local,
+)
 from manifolddiff.io.parquet_io import (
     LAYERS_ARROW_SCHEMA,
     SAMPLES_ARROW_SCHEMA,
@@ -41,6 +50,7 @@ from manifolddiff.io.schema import (
 
 __all__ = [
     "LAYERS_ARROW_SCHEMA",
+    "LOCAL_ATLAS_CSP",
     "MAX_STATIC_ASSET_BYTES",
     "MESH_MAGIC",
     "MESH_VERSION",
@@ -53,6 +63,7 @@ __all__ = [
     "AtlasStudyEntry",
     "DiffReport",
     "LayerMetricsRecord",
+    "LocalResponse",
     "ProvenanceMetadata",
     "SafeLoadPolicy",
     "SampleMetricsRecord",
@@ -60,11 +71,16 @@ __all__ = [
     "UnsafeCheckpointError",
     "build_atlas_bundle",
     "hf_load_kwargs",
+    "local_atlas_server",
     "pack_mesh_bin",
+    "prepare_atlas_data_root",
     "read_report_json",
     "read_report_parquet",
     "render_html_report",
+    "resolve_local_request",
+    "resolve_ui_root",
     "safe_load_state_dict",
+    "serve_atlas_local",
     "unpack_mesh_bin",
     "validate_checkpoint_path",
     "write_html_report",

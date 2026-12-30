@@ -1,28 +1,34 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Activity, AlertTriangle, ArrowRight, Check, Copy, Download } from 'lucide-react';
+import { Activity, AlertTriangle, ArrowRight, Camera, Check, Copy, Download } from 'lucide-react';
 import { DropReportZone } from './components/DropReportZone';
 import { HeaderBar } from './components/HeaderBar';
 import { LayerTelemetry } from './components/LayerTelemetry';
-import { ManifoldCanvas3D } from './components/ManifoldCanvas3D';
+import { LeaderboardView } from './components/LeaderboardView';
+import { ManifoldCanvas3D, type ManifoldCanvas3DHandle } from './components/ManifoldCanvas3D';
 import { SqlExplorerDrawer } from './components/SqlExplorerDrawer';
 import { StudyRail } from './components/StudyRail';
 import { SubmitManifestModal } from './components/SubmitManifestModal';
 import { Badge } from './components/ui/Badge';
 import { Button } from './components/ui/Button';
+import { Tabs } from './components/ui/Tabs';
+import { fetchLeaderboardDataset, findLeaderboardEntryForStudy } from './lib/leaderboard';
 import { parseMeshBin } from './lib/meshParser';
+import { downloadPngBlob, renderStudyShareCard } from './lib/shareCardCanvas';
 import { buildAtlasPermalink, downloadSvgElement, parseAtlasUrlState } from './lib/urlState';
 import {
   atlasManifestSchema,
   classifyStudyProvenance,
   studySummarySchema,
   type AtlasManifest,
+  type AtlasTab,
   type ColorPalette,
+  type LeaderboardDataset,
   type LoadedStudyData,
   type ThemeMode,
   type ViewMode,
 } from './types/atlas';
 
-const PREFERRED_DEFAULT_STUDY = 'qwen3b-bf16-vs-nf4';
+const PREFERRED_DEFAULT_STUDIES = ['qwen7b-bf16-vs-nf4', 'qwen3b-bf16-vs-nf4'] as const;
 const THEME_STORAGE_KEY = 'manifolddiff-theme';
 
 function loadInitialTheme(): ThemeMode {
@@ -46,8 +52,9 @@ export default function App() {
 
   const [theme, setTheme] = useState<ThemeMode>(loadInitialTheme);
   const [manifest, setManifest] = useState<AtlasManifest | null>(null);
+  const [activeTab, setActiveTab] = useState<AtlasTab>(initialUrl.tab ?? 'explorer');
   const [activeStudyId, setActiveStudyId] = useState<string>(
-    initialUrl.studyId ?? PREFERRED_DEFAULT_STUDY,
+    initialUrl.studyId ?? PREFERRED_DEFAULT_STUDIES[1],
   );
   const [loadedStudy, setLoadedStudy] = useState<LoadedStudyData | null>(null);
   const [selectedLayerIdx, setSelectedLayerIdx] = useState<number>(initialUrl.layerIdx ?? 0);
@@ -55,15 +62,22 @@ export default function App() {
   const [palette, setPalette] = useState<ColorPalette>('viridis');
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
+  const [leaderboardDataset, setLeaderboardDataset] = useState<LeaderboardDataset | null>(null);
+  const [leaderboardLoading, setLeaderboardLoading] = useState<boolean>(true);
+  const [leaderboardUnavailableReason, setLeaderboardUnavailableReason] = useState<string | null>(
+    null,
+  );
   const [dropZoneOpen, setDropZoneOpen] = useState<boolean>(false);
   const [submitModalOpen, setSubmitModalOpen] = useState<boolean>(false);
   const [copiedPermalink, setCopiedPermalink] = useState<boolean>(false);
+  const [exportingShareCard, setExportingShareCard] = useState<boolean>(false);
 
   const tier0CacheRef = useRef<Map<string, LoadedStudyData>>(new Map());
   const appliedInitialLayerRef = useRef<boolean>(false);
   const loadRequestIdRef = useRef<number>(0);
   const loadedSourceRef = useRef<LoadedStudyData['source'] | null>(null);
   const dualChartRef = useRef<SVGSVGElement | null>(null);
+  const canvas3DRef = useRef<ManifoldCanvas3DHandle | null>(null);
 
   // Sync theme attribute, meta theme-color, and localStorage
   useEffect(() => {
@@ -93,6 +107,17 @@ export default function App() {
         if (cancelled) return;
 
         const preferredOrder = [
+          'qwen7b-bf16-vs-nf4',
+          'qwen7b-bf16-vs-w8a8',
+          'qwen7b-bf16-vs-fp8',
+          'qwen7b-bf16-vs-w4a16',
+          'qwen7b-bf16-vs-gptq-int4',
+          'qwen7b-bf16-vs-gguf-q4km',
+          'qwen7b-bf16-vs-gguf-q2k',
+          'qwen7b-math-vs-r1-distill',
+          'r1-distill-7b-bf16-vs-nf4',
+          'qwen7b-instruct-vs-abliterated',
+          'qwen7b-base-vs-instruct',
           'qwen3b-bf16-vs-nf4',
           'qwen3b-base-vs-instruct',
           'qwen3b-lora-rank-sweep',
@@ -109,11 +134,12 @@ export default function App() {
         setManifest(parsed);
         const requested = initialUrl.studyId;
         const exists = parsed.studies.some((s) => s.study_id === requested);
+        const fallbackDefault = PREFERRED_DEFAULT_STUDIES.find((id) =>
+          parsed.studies.some((s) => s.study_id === id),
+        );
         const chosen = exists
           ? requested!
-          : parsed.studies.some((s) => s.study_id === PREFERRED_DEFAULT_STUDY)
-            ? PREFERRED_DEFAULT_STUDY
-            : parsed.studies[0]?.study_id ?? '';
+          : fallbackDefault ?? parsed.studies[0]?.study_id ?? '';
         setActiveStudyId(chosen);
       } catch (err) {
         if (!cancelled) {
@@ -220,18 +246,39 @@ export default function App() {
     void loadAtlasStudy(activeStudyId, manifest);
   }, [manifest, activeStudyId, loadAtlasStudy]);
 
-  // Deep-link URL query sync (?study=<id>&layer=<idx>&view=msa|cka)
+  // Optional static /data/leaderboard.json (strict content-type + Zod guard against SPA 404-as-200)
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      const result = await fetchLeaderboardDataset();
+      if (cancelled) return;
+      if (result.status === 'ok') {
+        setLeaderboardDataset(result.dataset);
+        setLeaderboardUnavailableReason(null);
+      } else {
+        setLeaderboardDataset(null);
+        setLeaderboardUnavailableReason(result.reason);
+      }
+      setLeaderboardLoading(false);
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Deep-link URL query sync (?study=<id>&layer=<idx>&view=msa|cka[&tab=leaderboard])
   useEffect(() => {
     if (!loadedStudy || loadedStudy.source !== 'atlas') return;
     const nextUrl = buildAtlasPermalink(window.location.origin, window.location.pathname, {
       studyId: loadedStudy.summary.study_id,
       layerIdx: selectedLayerIdx,
       view: viewMode,
+      tab: activeTab,
     });
     if (nextUrl !== window.location.href) {
       window.history.replaceState(null, '', nextUrl);
     }
-  }, [loadedStudy, selectedLayerIdx, viewMode]);
+  }, [loadedStudy, selectedLayerIdx, viewMode, activeTab]);
 
   const permalink = useMemo(() => {
     const id = loadedStudy?.summary.study_id ?? activeStudyId;
@@ -239,10 +286,17 @@ export default function App() {
       studyId: id,
       layerIdx: selectedLayerIdx,
       view: viewMode,
+      tab: activeTab,
     });
-  }, [loadedStudy, activeStudyId, selectedLayerIdx, viewMode]);
+  }, [loadedStudy, activeStudyId, selectedLayerIdx, viewMode, activeTab]);
+
+  const availableStudyIds = useMemo(
+    () => (manifest ? new Set(manifest.studies.map((s) => s.study_id)) : undefined),
+    [manifest],
+  );
 
   const handleSelectAtlasStudy = (studyId: string) => {
+    setActiveTab('explorer');
     if (loadedSourceRef.current && loadedSourceRef.current !== 'atlas') {
       loadedSourceRef.current = null;
       setLoadedStudy(null);
@@ -257,6 +311,7 @@ export default function App() {
   const handleLocalReportLoaded = (localStudy: LoadedStudyData) => {
     loadRequestIdRef.current += 1;
     loadedSourceRef.current = localStudy.source;
+    setActiveTab('explorer');
     setLoadedStudy(localStudy);
     setSelectedLayerIdx(0);
     setError(null);
@@ -278,6 +333,29 @@ export default function App() {
       dualChartRef.current,
       `manifolddiff-${loadedStudy.summary.study_id}-cka-vs-msa.svg`,
     );
+  };
+
+  const handleExportShareCard = async () => {
+    if (!loadedStudy || exportingShareCard) return;
+    setExportingShareCard(true);
+    try {
+      const snapshot = canvas3DRef.current?.capturePng() ?? null;
+      const leaderboardRow =
+        loadedStudy.source === 'atlas'
+          ? findLeaderboardEntryForStudy(leaderboardDataset, loadedStudy.summary.study_id)
+          : undefined;
+      const blob = await renderStudyShareCard(
+        loadedStudy.summary,
+        snapshot,
+        leaderboardRow,
+        loadedStudy.source,
+      );
+      downloadPngBlob(blob, `manifolddiff-${loadedStudy.summary.study_id}-share-card.png`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setExportingShareCard(false);
+    }
   };
 
   const provenanceKind = loadedStudy
@@ -309,7 +387,39 @@ export default function App() {
         />
 
         <main className="flex min-w-0 flex-1 flex-col gap-4 p-4 lg:p-5">
-          {error && (
+          <div className="overflow-hidden rounded-[6px] border border-[var(--border-subtle)] bg-[var(--bg-subtle)]">
+            <Tabs
+              items={[
+                {
+                  id: 'explorer' as const,
+                  label: '3D Explorer',
+                  badge: manifest?.studies.length,
+                },
+                {
+                  id: 'leaderboard' as const,
+                  label: 'Leaderboard',
+                  badge: leaderboardDataset?.entries.length,
+                },
+              ]}
+              value={activeTab}
+              onChange={setActiveTab}
+              ariaLabel="Atlas views"
+              className="border-b-0"
+            />
+          </div>
+
+          {activeTab === 'leaderboard' ? (
+            <LeaderboardView
+              dataset={leaderboardDataset}
+              loading={leaderboardLoading}
+              unavailableReason={leaderboardUnavailableReason}
+              availableStudyIds={availableStudyIds}
+              onInspectStudy={handleSelectAtlasStudy}
+              onBackToExplorer={() => setActiveTab('explorer')}
+            />
+          ) : (
+            <>
+              {error && (
             <div
               role="alert"
               className="flex items-center gap-2 rounded-[6px] border border-[var(--signal-danger-border)] bg-[var(--signal-danger-bg)] px-3.5 py-2.5 text-xs text-[var(--signal-danger-text)]"
@@ -342,7 +452,7 @@ export default function App() {
                       <Badge tone="accent">arXiv:2603.28764 Exact Reproduction</Badge>
                     )}
                     {provenanceKind === 'cuda-verified' && (
-                      <Badge tone="success">NVIDIA L4 CUDA Verified</Badge>
+                      <Badge tone="success">CUDA GPU Verified</Badge>
                     )}
                     {provenanceKind === 'local-proxy' && (
                       <Badge tone="warning">
@@ -390,6 +500,16 @@ export default function App() {
                   <Button variant="secondary" size="sm" onClick={handleExportSvg}>
                     <Download className="h-3.5 w-3.5" aria-hidden="true" />
                     <span>Export SVG</span>
+                  </Button>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    disabled={exportingShareCard}
+                    onClick={() => void handleExportShareCard()}
+                    title="Export 2400×1350 warm-paper editorial share card PNG"
+                  >
+                    <Camera className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>{exportingShareCard ? 'Exporting…' : 'Export Share Card'}</span>
                   </Button>
                 </div>
               </section>
@@ -468,6 +588,7 @@ export default function App() {
               <div className="grid grid-cols-1 gap-4 xl:grid-cols-12">
                 <div className="xl:col-span-7">
                   <ManifoldCanvas3D
+                    ref={canvas3DRef}
                     mesh={loadedStudy.mesh}
                     layers={loadedStudy.summary.layers}
                     selectedLayerIdx={selectedLayerIdx}
@@ -495,6 +616,8 @@ export default function App() {
               <SqlExplorerDrawer study={loadedStudy} />
             </>
           ) : null}
+            </>
+          )}
 
           <footer className="mt-auto flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-3 text-[11px] text-[var(--text-muted)]">
             <span>

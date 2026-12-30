@@ -6,6 +6,7 @@ export const MAX_LOCAL_REPORT_BYTES = 50 * 1024 * 1024; // 50 MiB client RAM saf
 export type ViewMode = 'msa' | 'cka';
 export type ColorPalette = 'viridis' | 'cividis';
 export type ThemeMode = 'dark' | 'light';
+export type AtlasTab = 'explorer' | 'leaderboard';
 
 export type StudyProvenanceKind = 'paper-repro' | 'cuda-verified' | 'local-proxy' | 'local-report';
 
@@ -149,3 +150,48 @@ export interface LoadedStudyData {
   samplesParquetUrl?: string;
   localParquetFile?: File;
 }
+
+const SAFE_STUDY_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+
+export const leaderboardEntrySchema = z.object({
+  study_id: z.string().regex(SAFE_STUDY_ID_RE).nullable(),
+  variant: z.string().min(1),
+  family: z.enum(['quantization', 'lineage']),
+  bits: z.number().finite().positive(),
+  vram_gb: z.number().finite().min(0),
+  wikitext2_ppl: z.number().finite().positive().nullable(),
+  ppl_delta: z.number().finite().nullable(),
+  gsm8k_acc: z.number().finite().min(0).max(100).nullable(),
+  gsm8k_delta: z.number().finite().nullable(),
+  humaneval_pass1: z.number().finite().min(0).max(100).nullable(),
+  humaneval_delta: z.number().finite().nullable(),
+  mean_cka: z.number().finite().min(0).max(1),
+  mean_msa_distance: z.number().finite().min(0).max(1),
+  peak_msa_distance: z.number().finite().min(0).max(1),
+  max_divergence_gap: z.number().finite().min(-1).max(1),
+  ad_backend: z.string().min(1),
+  degenerate_layers: z.number().int().min(0),
+  notes: z.string(),
+});
+
+export type LeaderboardEntry = z.infer<typeof leaderboardEntrySchema>;
+
+export const leaderboardCorrelationsSchema = z.object({
+  ppl_vs_gsm8k_pearson: z.number().finite().min(-1).max(1).nullable(),
+  ppl_vs_gsm8k_spearman: z.number().finite().min(-1).max(1).nullable(),
+  d_sr_vs_gsm8k_pearson: z.number().finite().min(-1).max(1).nullable(),
+  d_sr_vs_gsm8k_spearman: z.number().finite().min(-1).max(1).nullable(),
+});
+
+export type LeaderboardCorrelations = z.infer<typeof leaderboardCorrelationsSchema>;
+
+export const leaderboardDatasetSchema = z.object({
+  schema_version: z.string().min(1),
+  generated_at_utc: z.string().min(1),
+  anchor_model: z.string().min(1),
+  gpu: z.string().min(1),
+  correlations: leaderboardCorrelationsSchema,
+  entries: z.array(leaderboardEntrySchema),
+});
+
+export type LeaderboardDataset = z.infer<typeof leaderboardDatasetSchema>;

@@ -32,9 +32,25 @@ inputs:
     required: false
     default: ""
   quantize-b:
-    description: "Optional quantization mode for model-b: none or nf4."
+    description: "Optional quantization mode for model-b: none, nf4, or auto-prequant."
     required: false
     default: "none"
+  gguf-file-a:
+    description: "Optional GGUF filename within model-a repo or directory."
+    required: false
+    default: ""
+  gguf-file-b:
+    description: "Optional GGUF filename within model-b repo or directory."
+    required: false
+    default: ""
+  dtype:
+    description: "Model load dtype: auto, bfloat16, float16, or float32."
+    required: false
+    default: "bfloat16"
+  sequential:
+    description: "Set to 'true' to load and extract Model A and Model B sequentially to halve peak VRAM."
+    required: false
+    default: "false"
   probes:
     description: "Number of orthonormal tangent probes k (2..128; omit for study/checkpoint default)."
     required: false
@@ -101,6 +117,10 @@ runs:
         INPUT_LAYERS: ${{ inputs.layers }}
         INPUT_LORA_B: ${{ inputs.lora-b }}
         INPUT_QUANTIZE_B: ${{ inputs.quantize-b }}
+        INPUT_GGUF_FILE_A: ${{ inputs.gguf-file-a }}
+        INPUT_GGUF_FILE_B: ${{ inputs.gguf-file-b }}
+        INPUT_DTYPE: ${{ inputs.dtype }}
+        INPUT_SEQUENTIAL: ${{ inputs.sequential }}
         INPUT_PROBES: ${{ inputs.probes }}
         INPUT_SAMPLES: ${{ inputs.samples }}
         INPUT_SEED: ${{ inputs.seed }}
@@ -117,6 +137,9 @@ runs:
         fi
         if [ "${INPUT_QUANTIZE_B}" = "nf4" ]; then
           EXTRAS+=("quant")
+        fi
+        if [ "${INPUT_QUANTIZE_B}" = "auto-prequant" ] || [ -n "${INPUT_GGUF_FILE_A}" ] || [ -n "${INPUT_GGUF_FILE_B}" ]; then
+          EXTRAS+=("quant-ext")
         fi
         EXTRAS_SUFFIX=""
         if [ "${#EXTRAS[@]}" -gt 0 ]; then
@@ -149,6 +172,18 @@ runs:
         fi
         if [ "${INPUT_QUANTIZE_B}" != "none" ] && [ -n "${INPUT_QUANTIZE_B}" ]; then
           ARGS+=(--quantize-b "${INPUT_QUANTIZE_B}")
+        fi
+        if [ -n "${INPUT_GGUF_FILE_A}" ]; then
+          ARGS+=(--gguf-file-a "${INPUT_GGUF_FILE_A}")
+        fi
+        if [ -n "${INPUT_GGUF_FILE_B}" ]; then
+          ARGS+=(--gguf-file-b "${INPUT_GGUF_FILE_B}")
+        fi
+        if [ -n "${INPUT_DTYPE}" ]; then
+          ARGS+=(--dtype "${INPUT_DTYPE}")
+        fi
+        if [ "${INPUT_SEQUENTIAL}" = "true" ]; then
+          ARGS+=(--sequential)
         fi
         if [ -n "${INPUT_FAIL_ON_MSA}" ]; then
           ARGS+=(--fail-on-msa-distance "${INPUT_FAIL_ON_MSA}")

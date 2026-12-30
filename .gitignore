@@ -20,6 +20,7 @@ build/
 # Frontend & Cloudflare
 ui/node_modules/
 ui/dist/
+src/manifolddiff/_atlas_ui/
 edge/node_modules/
 edge/.wrangler/
 ui/.wrangler/

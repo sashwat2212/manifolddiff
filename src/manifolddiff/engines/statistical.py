@@ -45,7 +45,8 @@ def compute_statistical_pullback(  # noqa: PLR0913
         chunk_size: Vocabulary tile size for Fisher-Rao streaming.
         backend: Fisher-Rao kernel backend (``"auto"``, ``"triton"``, or ``"torch"``).
         force_ad: Optional AD backend override.
-        audit_fd: Whether to audit ``h`` vs ``h/2`` step convergence under ``central_fd``.
+        audit_fd: Whether to audit ``h`` vs ``h/2`` (or ``2h`` when ULP-floored) step
+            convergence under ``central_fd``.
 
     Returns:
         Tuple ``(metric_float64, ad_backend, fd_warning)`` where ``metric_float64`` has
