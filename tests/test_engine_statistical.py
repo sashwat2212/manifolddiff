@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import math
 from typing import TYPE_CHECKING, cast
 
 import pytest
@@ -367,3 +368,97 @@ def test_central_fd_detects_internal_bf16_downcast_at_d3584() -> None:
     ).squeeze(0)
     spd = compare_spd_metrics(g_ref, g_fd, eps=1e-5, include_baselines=False)
     assert spd.msa_distance < 0.05
+
+
+def test_central_fd_retains_probed_out_dtype_on_runtime_fallback() -> None:
+    from manifolddiff.engines.dispatcher import ulp_fd_step  # noqa: PLC0415
+
+    gen = torch.Generator().manual_seed(77)
+    d_model = 16
+    x_fp16 = torch.randn(1, d_model, generator=gen, dtype=torch.float16)
+    x_f32 = x_fp16.to(torch.float32)
+    basis = build_tangent_basis(x_fp16, probes=2, method="qr", seed=13)
+    weight_fp16 = torch.randn(d_model, d_model, generator=gen, dtype=torch.float16) * 0.2
+
+    native_steps: list[float] = []
+
+    def _probe_bf16_then_fail_f32(inp: torch.Tensor) -> torch.Tensor:
+        if inp.dtype == torch.float32:
+            if torch.equal(inp, x_f32):
+                # Initial unperturbed probe returns coarser bfloat16 output.
+                return (inp @ weight_fp16.to(torch.float32)).to(torch.bfloat16)
+            msg = "simulated float32 kernel failure on perturbed input"
+            raise RuntimeError(msg)
+        diff = (inp.to(torch.float64) - x_fp16.to(torch.float64)).reshape(-1)
+        native_steps.append(float(diff.pow(2).sum().sqrt().item()))
+        return (inp @ weight_fp16).to(torch.bfloat16)
+
+    res = CentralFDBackend(audit_convergence=False).compute(
+        _probe_bf16_then_fail_f32, x_fp16, basis
+    )
+    assert res.backend == "central_fd"
+    assert native_steps, "Expected native fp16 fallback evaluations."
+
+    rms = float(x_fp16.to(torch.float64).pow(2).mean().sqrt().item())
+    expected_bf16_step = ulp_fd_step(d_model, rms, torch.bfloat16)
+    fp16_step = ulp_fd_step(d_model, rms, torch.float16)
+    assert expected_bf16_step > 4.0 * fp16_step
+    assert min(native_steps) == pytest.approx(expected_bf16_step, rel=0.05)
+
+
+def test_multi_layer_central_fd_audits_each_layer_at_its_own_step() -> None:
+    from manifolddiff.engines.dispatcher import (  # noqa: PLC0415
+        FD_REL_STEP,
+        MIN_RMS_FLOOR,
+        _multi_layer_central_fd,  # pyright: ignore[reportPrivateUsage]
+        ulp_fd_step,
+    )
+
+    gen = torch.Generator().manual_seed(88)
+    d_model = 16
+    x_bf16 = torch.ones(1, d_model, dtype=torch.bfloat16)
+    x_f32 = x_bf16.to(torch.float32)
+    basis = build_tangent_basis(x_bf16, probes=2, method="qr", seed=19)
+    w_ok = torch.randn(d_model, d_model, generator=gen, dtype=torch.float32) * 0.25
+
+    rms = float(x_bf16.to(torch.float64).pow(2).mean().sqrt().item())
+    base_step = FD_REL_STEP * max(rms, MIN_RMS_FLOOR)
+    fallback_step = max(base_step, ulp_fd_step(d_model, rms, torch.bfloat16))
+    assert fallback_step > 10.0 * base_step
+
+    recorded_steps: list[float] = []
+
+    def _multi_fn(inp: torch.Tensor) -> dict[str, torch.Tensor]:
+        diff = (inp.to(torch.float64) - x_f32.to(torch.float64)).reshape(-1)
+        step_norm = float(diff.pow(2).sum().sqrt().item())
+        recorded_steps.append(step_norm)
+        # layer_ok stays in float32 (nonzero at base_step) and is nonlinear enough that
+        # auditing at 2 * fallback_step would diverge wildly from base_step.
+        y_ok = inp @ w_ok + 0.5 * (inp - x_f32).pow(3)
+        # layer_downcast quantizes through bfloat16 -> zeroes out at base_step, nonzero at fallback.
+        y_downcast = inp.to(torch.bfloat16).to(torch.float32)
+        return {"layer_ok": y_ok, "layer_downcast": y_downcast}
+
+    primals = {
+        "layer_ok": torch.zeros(1, d_model, dtype=torch.float32),
+        "layer_downcast": torch.zeros(1, d_model, dtype=torch.float32),
+    }
+    tangents, warnings = _multi_layer_central_fd(
+        _multi_fn,
+        ("layer_ok", "layer_downcast"),
+        x_bf16,
+        basis,
+        primals,
+        batched=True,
+        broadcast_last_dim=False,
+        audit_fd=True,
+    )
+
+    assert float(tangents["layer_ok"].abs().max().item()) > 0.0
+    assert float(tangents["layer_downcast"].abs().max().item()) > 0.0
+    # layer_ok must be audited at base_step * 0.5 (not 2 * fallback_step), and layer_downcast
+    # must be audited at 2 * fallback_step.
+    assert any(math.isclose(s, base_step * 0.5, rel_tol=1e-2) for s in recorded_steps)
+    assert any(math.isclose(s, fallback_step * 2.0, rel_tol=1e-2) for s in recorded_steps)
+    assert warnings["layer_ok"] is False
+    assert warnings["layer_downcast"] is False

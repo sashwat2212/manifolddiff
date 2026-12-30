@@ -1768,3 +1768,209 @@ def test_load_hf_model_preserves_dequant_metadata_across_peft_wrap(
     note = getattr(wrapped, "_manifolddiff_quant_note", None)
     assert isinstance(note, str)
     assert "dequantize" in note.lower()
+
+
+def test_load_hf_model_cuda_indexed_device_sets_device_map_auto(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    real_import = importlib.import_module
+    base_lm = _FakeCausalLM(d_model=8, vocab_size=16, num_layers=2, seed=7)
+    captured_kwargs: list[dict[str, object]] = []
+    active_quant_cfg: dict[str, object] = {}
+
+    class _FakeAutoConfig:
+        @staticmethod
+        def from_pretrained(_repo: str, **_kwargs: object) -> SimpleNamespace:
+            return SimpleNamespace(
+                architectures=["Qwen2ForCausalLM"],
+                vocab_size=16,
+                quantization_config=dict(active_quant_cfg),
+            )
+
+    class _FakeAutoModelForCausalLM:
+        @staticmethod
+        def from_pretrained(_repo: str, **kwargs: object) -> nn.Module:
+            captured_kwargs.append(dict(kwargs))
+            return base_lm
+
+    fake_registry: dict[str, object] = {
+        "transformers": SimpleNamespace(
+            AutoConfig=_FakeAutoConfig,
+            AutoModelForCausalLM=_FakeAutoModelForCausalLM,
+            AutoModel=_FakeAutoModelForCausalLM,
+        ),
+        "compressed_tensors": SimpleNamespace(__version__="0.8.0"),
+        "gptqmodel": SimpleNamespace(__version__="2.0.0"),
+    }
+
+    def _fake_import(name: str, package: str | None = None) -> object:
+        return fake_registry[name] if name in fake_registry else real_import(name, package)
+
+    monkeypatch.setattr(importlib, "import_module", _fake_import)
+
+    # 1. compressed-tensors path (_configure_compressed_tensors) with explicit device="cuda:0"
+    active_quant_cfg.clear()
+    active_quant_cfg.update(
+        {
+            "quant_method": "compressed-tensors",
+            "format": "int-quantized",
+            "config_groups": {
+                "group_0": {
+                    "weights": {"type": "int", "num_bits": 8},
+                    "input_activations": {"type": "int", "num_bits": 8},
+                }
+            },
+        }
+    )
+    spec_ct = HFModelSpec(repo_or_path="org/Qwen2.5-W8A8", quantize_mode="auto-prequant")
+    load_hf_model(spec_ct, task="causal-lm", device="cuda:0")
+    assert captured_kwargs[-1]["device_map"] == "auto"
+
+    # 2. gptq path (_set_default_device_map) with explicit device="cuda:0"
+    active_quant_cfg.clear()
+    active_quant_cfg.update({"quant_method": "gptq", "bits": 4})
+    spec_gptq = HFModelSpec(repo_or_path="org/Qwen2.5-GPTQ", quantize_mode="auto-prequant")
+    load_hf_model(spec_gptq, task="causal-lm", device="cuda:0")
+    assert captured_kwargs[-1]["device_map"] == "auto"
+
+
+def test_has_quantized_modules_detects_int8_and_float8_weights() -> None:
+    lin_bf16 = nn.Linear(4, 4).to(torch.bfloat16)
+    assert _has_quantized_modules(lin_bf16) is False
+
+    lin_int8 = nn.Linear(4, 4, bias=False)
+    lin_int8.weight = nn.Parameter(torch.zeros(4, 4, dtype=torch.int8), requires_grad=False)
+    assert _has_quantized_modules(lin_int8) is True
+
+    fp8_dtype = getattr(torch, "float8_e4m3fn", None)
+    if fp8_dtype is not None:
+        lin_fp8 = nn.Linear(4, 4, bias=False)
+        lin_fp8.weight = nn.Parameter(torch.zeros(4, 4, dtype=fp8_dtype), requires_grad=False)
+        assert _has_quantized_modules(lin_fp8) is True
+
+
+def test_cache_model_a_requires_all_three_cache_files(tmp_path: Path) -> None:
+    lm_a = _FakeCausalLM(d_model=8, vocab_size=32, num_layers=2, seed=11)
+    lm_b = _FakeCausalLM(d_model=8, vocab_size=32, num_layers=2, seed=12)
+    loaded_repos: list[str] = []
+
+    def _loader(spec: HFModelSpec) -> nn.Module:
+        loaded_repos.append(spec.repo_or_path)
+        return lm_a if spec.repo_or_path == "org/model-a" else lm_b
+
+    spec_a = HFModelSpec(repo_or_path="org/model-a")
+    spec_b = HFModelSpec(repo_or_path="org/model-b")
+    cache_npz = tmp_path / "anchor_a.npz"
+
+    diff_hf_models(
+        spec_a,
+        spec_b,
+        engine="statistical",
+        probes=2,
+        samples=2,
+        sequential=True,
+        cache_model_a=cache_npz,
+        model_loader=_loader,
+    )
+    assert loaded_repos == ["org/model-a", "org/model-b"]
+    inputs_npz = tmp_path / "anchor_a.inputs.npz"
+    meta_json = tmp_path / "anchor_a.meta.json"
+    assert cache_npz.is_file()
+    assert meta_json.is_file()
+    assert inputs_npz.is_file()
+
+    # Cache hit skips model_a when all 3 files exist.
+    loaded_repos.clear()
+    diff_hf_models(
+        spec_a,
+        spec_b,
+        engine="statistical",
+        probes=2,
+        samples=2,
+        sequential=True,
+        cache_model_a=cache_npz,
+        model_loader=_loader,
+    )
+    assert loaded_repos == ["org/model-b"]
+
+    # Deleting .inputs.npz must force a cache miss and reload model_a.
+    inputs_npz.unlink()
+    loaded_repos.clear()
+    diff_hf_models(
+        spec_a,
+        spec_b,
+        engine="statistical",
+        probes=2,
+        samples=2,
+        sequential=True,
+        cache_model_a=cache_npz,
+        model_loader=_loader,
+    )
+    assert loaded_repos == ["org/model-a", "org/model-b"]
+    assert inputs_npz.is_file()
+
+
+def test_build_prompt_calibration_inputs_forwards_gguf_file_to_tokenizer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from manifolddiff.hf_adapter import (  # noqa: PLC0415
+        _build_prompt_calibration_inputs,  # pyright: ignore[reportPrivateUsage]
+    )
+
+    real_import = importlib.import_module
+    tok_calls: list[tuple[str, dict[str, object]]] = []
+
+    class _FakeTokenizer:
+        def __call__(self, _text: str, **_kwargs: object) -> dict[str, torch.Tensor]:
+            return {"input_ids": torch.tensor([[1, 2, 3, 4]], dtype=torch.long)}
+
+    class _FakeAutoTokenizer:
+        @staticmethod
+        def from_pretrained(repo: str, **kwargs: object) -> _FakeTokenizer:
+            tok_calls.append((repo, dict(kwargs)))
+            return _FakeTokenizer()
+
+    fake_transformers = SimpleNamespace(AutoTokenizer=_FakeAutoTokenizer)
+
+    def _fake_import(name: str, package: str | None = None) -> object:
+        return fake_transformers if name == "transformers" else real_import(name, package)
+
+    class _EmbLM(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.emb = nn.Embedding(32, 8)
+
+        def get_input_embeddings(self) -> nn.Embedding:
+            return self.emb
+
+    monkeypatch.setattr(importlib, "import_module", _fake_import)
+    lm = _EmbLM()
+
+    gguf_spec = HFModelSpec(
+        repo_or_path="bartowski/Qwen2.5-7B-Instruct-GGUF",
+        gguf_file="Qwen2.5-7B-Instruct-Q4_K_M.gguf",
+    )
+    _build_prompt_calibration_inputs(
+        lm,
+        gguf_spec,
+        prompts_file=None,
+        samples=2,
+        seq_len=16,
+        device=torch.device("cpu"),
+        dtype=torch.float32,
+    )
+    assert len(tok_calls) == 1
+    assert tok_calls[0][0] == "bartowski/Qwen2.5-7B-Instruct-GGUF"
+    assert tok_calls[0][1]["gguf_file"] == "Qwen2.5-7B-Instruct-Q4_K_M.gguf"
+
+    plain_spec = HFModelSpec(repo_or_path="Qwen/Qwen2.5-7B-Instruct")
+    _build_prompt_calibration_inputs(
+        lm,
+        plain_spec,
+        prompts_file=None,
+        samples=2,
+        seq_len=16,
+        device=torch.device("cpu"),
+        dtype=torch.float32,
+    )
+    assert "gguf_file" not in tok_calls[1][1]

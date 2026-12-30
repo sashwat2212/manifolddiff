@@ -11,7 +11,7 @@ from torch.autograd import forward_ad
 from torch.nn.attention import SDPBackend, sdpa_kernel
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable, Mapping, Sequence
 
 ADBackendName = Literal["exact_dual_jvp", "local_vjp", "central_fd"]
 _MAX_EXACT_JVP_SEQ_LEN = 512
@@ -361,8 +361,10 @@ class CentralFDBackend:
         if x.dtype in LOW_PRECISION_DTYPES:
             x_f32 = x.detach().to(torch.float32)
             basis_f32 = basis.detach().to(device=x.device, dtype=torch.float32)
+            resolved_out_dtype: torch.dtype | None = out_dtype
             try:
-                resolved_out_dtype = fn(x_f32).dtype if out_dtype is None else out_dtype
+                if resolved_out_dtype is None:
+                    resolved_out_dtype = fn(x_f32).dtype
                 step = (
                     max(base_step, ulp_fd_step(d_basis, rms, resolved_out_dtype))
                     if resolved_out_dtype in LOW_PRECISION_DTYPES
@@ -378,7 +380,7 @@ class CentralFDBackend:
                 )
             except RuntimeError:
                 basis_native = basis.detach().to(device=x.device, dtype=x.dtype)
-                eff_dtype = coarser_low_precision_dtype(x.dtype, out_dtype)
+                eff_dtype = coarser_low_precision_dtype(x.dtype, resolved_out_dtype)
                 safe_step = max(base_step, ulp_fd_step(d_basis, rms, eff_dtype))
                 tangents_h = self._eval_step(
                     fn,
@@ -515,6 +517,47 @@ def _eval_multi_layer_fd(  # noqa: PLR0913
     return {name: torch.stack(cols, dim=-1) for name, cols in cols_by_layer.items()}
 
 
+def _audit_multi_layer_fd(  # noqa: PLR0913
+    multi_fn: Callable[[torch.Tensor], dict[str, torch.Tensor]],
+    layer_names: Sequence[str],
+    tangents_h: Mapping[str, torch.Tensor],
+    step_by_layer: Mapping[str, float],
+    *,
+    x_eval: torch.Tensor,
+    basis_eval: torch.Tensor,
+    base_step: float,
+    batched: bool,
+    broadcast_last_dim: bool,
+) -> dict[str, bool]:
+    groups_by_step: dict[float, list[str]] = {}
+    for name in layer_names:
+        groups_by_step.setdefault(step_by_layer[name], []).append(name)
+
+    warnings_by_layer: dict[str, bool] = {}
+    for layer_step, group_layers in groups_by_step.items():
+        audit_step = layer_step * 2.0 if layer_step > base_step else layer_step * 0.5
+        tangents_audit = _eval_multi_layer_fd(
+            multi_fn,
+            group_layers,
+            x_eval,
+            basis_eval,
+            audit_step,
+            batched=batched,
+            broadcast_last_dim=broadcast_last_dim,
+        )
+        for name in group_layers:
+            warnings_by_layer[name] = (
+                _fd_rel_error(
+                    tangents_h[name],
+                    tangents_audit[name],
+                    step=layer_step,
+                    audit_step=audit_step,
+                )
+                > FD_WARNING_THRESHOLD
+            )
+    return warnings_by_layer
+
+
 def _multi_layer_central_fd(  # noqa: PLR0913
     multi_fn: Callable[[torch.Tensor], dict[str, torch.Tensor]],
     layer_names: Sequence[str],
@@ -538,6 +581,7 @@ def _multi_layer_central_fd(  # noqa: PLR0913
             if out_dtype in LOW_PRECISION_DTYPES
             else base_step
         )
+        step_by_layer: dict[str, float] = dict.fromkeys(layer_names, step)
 
         if x.dtype in LOW_PRECISION_DTYPES:
             x_f32 = x.detach().to(torch.float32)
@@ -557,6 +601,7 @@ def _multi_layer_central_fd(  # noqa: PLR0913
                 basis_eval = basis.detach().to(device=x.device, dtype=x.dtype)
                 eff_dtype = coarser_low_precision_dtype(x.dtype, out_dtype)
                 step = max(base_step, ulp_fd_step(d_basis, rms, eff_dtype))
+                step_by_layer = dict.fromkeys(layer_names, step)
                 tangents_h = _eval_multi_layer_fd(
                     multi_fn,
                     layer_names,
@@ -585,13 +630,10 @@ def _multi_layer_central_fd(  # noqa: PLR0913
                         batched=batched,
                         broadcast_last_dim=broadcast_last_dim,
                     )
-                    updated_any = False
                     for name in zeroed:
                         if float(tangents_safe[name].abs().max().item()) > 0.0:
                             tangents_h[name] = tangents_safe[name]
-                            updated_any = True
-                    if updated_any:
-                        step = fallback_step
+                            step_by_layer[name] = fallback_step
         else:
             x_eval = x
             basis_eval = basis.detach().to(device=x.device, dtype=x.dtype)
@@ -608,23 +650,17 @@ def _multi_layer_central_fd(  # noqa: PLR0913
         if not audit_fd:
             return tangents_h, dict.fromkeys(layer_names, False)
 
-        audit_step = step * 2.0 if step > base_step else step * 0.5
-        tangents_audit = _eval_multi_layer_fd(
+        warnings_by_layer = _audit_multi_layer_fd(
             multi_fn,
             layer_names,
-            x_eval,
-            basis_eval,
-            audit_step,
+            tangents_h,
+            step_by_layer,
+            x_eval=x_eval,
+            basis_eval=basis_eval,
+            base_step=base_step,
             batched=batched,
             broadcast_last_dim=broadcast_last_dim,
         )
-        warnings_by_layer = {
-            name: _fd_rel_error(
-                tangents_h[name], tangents_audit[name], step=step, audit_step=audit_step
-            )
-            > FD_WARNING_THRESHOLD
-            for name in layer_names
-        }
         return tangents_h, warnings_by_layer
 
 

@@ -67,6 +67,7 @@ if TYPE_CHECKING:
     from types import FrameType, TracebackType
 
     from manifolddiff.io.schema import DiffReport
+    from scripts.e2e.eval_downstream import EvalScores
 
 logger = logging.getLogger(__name__)
 
@@ -83,7 +84,7 @@ QWEN7B_GGUF_REPO_ID: Final[str] = "bartowski/Qwen2.5-7B-Instruct-GGUF"
 QWEN7B_GGUF_Q4KM_FILE: Final[str] = "Qwen2.5-7B-Instruct-Q4_K_M.gguf"
 QWEN7B_GGUF_Q2K_FILE: Final[str] = "Qwen2.5-7B-Instruct-Q2_K.gguf"
 
-DEFAULT_MAX_RUNTIME_S: Final[float] = 7200.0
+DEFAULT_MAX_RUNTIME_S: Final[float] = 10800.0
 _DEFAULT_PROBES: Final[int] = 16
 _DEFAULT_SAMPLES: Final[int] = 16
 _DEFAULT_MAX_LAYERS: Final[int] = 8
@@ -168,7 +169,10 @@ V030_STUDY_SPECS: Final[tuple[V030StudySpec, ...]] = (
         variant="fp8-dynamic",
         bits=8.0,
         title="Qwen2.5-7B-Instruct BF16 vs. FP8-Dynamic",
-        description="Weight-dequantized FP8 on A100 (optional L4 sm_89 parity check).",
+        description=(
+            "Weight-dequantized FP8 on A100 "
+            "(peak eval VRAM reflects BF16 dequantized weights; optional L4 sm_89 parity check)."
+        ),
         model_a=HFModelSpec(repo_or_path=QWEN7B_INSTRUCT_ID, dtype="bfloat16"),
         model_b=HFModelSpec(
             repo_or_path=QWEN7B_FP8_ID, quantize_mode="auto-prequant", dtype="auto"
@@ -187,7 +191,10 @@ V030_STUDY_SPECS: Final[tuple[V030StudySpec, ...]] = (
         variant="w4a16-ct",
         bits=4.0,
         title="Qwen2.5-7B-Instruct BF16 vs. W4A16",
-        description="CompressedTensorsConfig(dequantize=True) exact-JVP W4A16 comparison.",
+        description=(
+            "CompressedTensorsConfig(dequantize=True) exact-JVP W4A16 comparison "
+            "(peak eval VRAM reflects BF16 dequantized weights)."
+        ),
         model_a=HFModelSpec(repo_or_path=QWEN7B_INSTRUCT_ID, dtype="bfloat16"),
         model_b=HFModelSpec(
             repo_or_path=QWEN7B_W4A16_ID, quantize_mode="auto-prequant", dtype="auto"
@@ -225,7 +232,10 @@ V030_STUDY_SPECS: Final[tuple[V030StudySpec, ...]] = (
         variant="gguf-q4km",
         bits=4.5,
         title="Qwen2.5-7B-Instruct BF16 vs. GGUF Q4_K_M",
-        description="Exact-JVP pullback on dequantized bfloat16 GGUF Q4_K_M weights.",
+        description=(
+            "Exact-JVP pullback on dequantized bfloat16 GGUF Q4_K_M weights "
+            "(peak eval VRAM reflects BF16 dequantized weights)."
+        ),
         model_a=HFModelSpec(repo_or_path=QWEN7B_INSTRUCT_ID, dtype="bfloat16"),
         model_b=HFModelSpec(
             repo_or_path=QWEN7B_GGUF_REPO_ID,
@@ -246,7 +256,10 @@ V030_STUDY_SPECS: Final[tuple[V030StudySpec, ...]] = (
         variant="gguf-q2k",
         bits=2.5,
         title="Qwen2.5-7B-Instruct BF16 vs. GGUF Q2_K",
-        description="Extreme 2-bit quantization stress control (GGUF Q2_K).",
+        description=(
+            "Extreme 2-bit quantization stress control "
+            "(GGUF Q2_K; peak eval VRAM reflects BF16 dequantized weights)."
+        ),
         model_a=HFModelSpec(repo_or_path=QWEN7B_INSTRUCT_ID, dtype="bfloat16"),
         model_b=HFModelSpec(
             repo_or_path=QWEN7B_GGUF_REPO_ID,
@@ -451,6 +464,44 @@ def _is_study_completed(
 def _has_valid_live_anchor(anchor_path: Path) -> bool:
     anchor = _load_json_dict(anchor_path)
     return anchor is not None and anchor.get("dry_run") is not True
+
+
+def _has_complete_anchor_cache(anchor_cache_npz: Path) -> bool:
+    return (
+        anchor_cache_npz.is_file()
+        and anchor_cache_npz.with_suffix(".meta.json").is_file()
+        and anchor_cache_npz.with_suffix(".inputs.npz").is_file()
+    )
+
+
+def _discover_completed_report_dirs(
+    reports_root: Path,
+    evals_dir: Path,
+    *,
+    dry_run: bool,
+    require_eval_record: bool,
+) -> list[Path]:
+    discovered: list[Path] = []
+    if not reports_root.is_dir():
+        return discovered
+    for study_dir in sorted(reports_root.iterdir()):
+        if not study_dir.is_dir():
+            continue
+        sid = study_dir.name
+        eval_record_path = evals_dir / f"{sid}.json" if require_eval_record else None
+        if not _is_study_completed(
+            study_dir,
+            sid,
+            eval_record_path=eval_record_path,
+            dry_run=dry_run,
+        ):
+            continue
+        if dry_run:
+            marker = _load_json_dict(study_dir / COMPLETION_MARKER_NAME)
+            if marker is not None and marker.get("dry_run") is False:
+                continue
+        discovered.append(study_dir)
+    return discovered
 
 
 def _write_completion_marker(study_dir: Path, study_id: str, *, dry_run: bool) -> Path:
@@ -917,7 +968,7 @@ def _sweep_layer_fd_multipliers(  # noqa: PLR0913
     d_model: int,
     probes: int,
     accepts_use_cache: bool,
-) -> dict[str, float]:
+) -> tuple[dict[str, float], str]:
     target_mod = _extract_module_by_name(model, layer_name)
     captured: list[torch.Tensor] = []
 
@@ -947,19 +998,29 @@ def _sweep_layer_fd_multipliers(  # noqa: PLR0913
             raise RuntimeError(msg)
         return captured[0]
 
-    exact = compute_tangents(
+    exact_res = compute_tangents(
         _layer_fn,
         x_input,
         basis,
         force_backend="exact_dual_jvp",
-    ).tangents.to(torch.float64)
+    )
+    if exact_res.backend != "exact_dual_jvp":
+        return (
+            {f"{int(mult)}x": float("inf") for mult in _FD_SWEEP_MULTIPLIERS},
+            exact_res.backend,
+        )
+
+    exact = exact_res.tangents.to(torch.float64)
     raw_exact_norm = float(exact.pow(2).sum().sqrt().item())
     if (
         not bool(torch.isfinite(exact).all().item())
         or not math.isfinite(raw_exact_norm)
         or raw_exact_norm <= 0.0
     ):
-        return {f"{int(mult)}x": float("inf") for mult in _FD_SWEEP_MULTIPLIERS}
+        return (
+            {f"{int(mult)}x": float("inf") for mult in _FD_SWEEP_MULTIPLIERS},
+            exact_res.backend,
+        )
 
     exact_norm = exact.pow(2).sum().sqrt()
     rms = float(x_input.to(torch.float32).pow(2).mean().sqrt().item())
@@ -980,7 +1041,7 @@ def _sweep_layer_fd_multipliers(  # noqa: PLR0913
             approx = torch.stack(fd_cols, dim=-1)
             rel_err = float(((approx - exact).pow(2).sum().sqrt() / exact_norm).item())
             layer_errors[f"{int(mult)}x"] = rel_err if math.isfinite(rel_err) else float("inf")
-    return layer_errors
+    return layer_errors, exact_res.backend
 
 
 def run_fd_ulp_sweep(model: nn.Module | None = None) -> dict[str, object]:
@@ -1027,9 +1088,10 @@ def run_fd_ulp_sweep(model: nn.Module | None = None) -> dict[str, object]:
         basis = raw_basis / raw_basis.pow(2).sum(dim=0, keepdim=True).sqrt().clamp_min(1e-8)
 
         per_layer: dict[str, dict[str, float]] = {}
+        fallback_backends: dict[str, str] = {}
         worst_by_mult: dict[str, float] = {f"{int(m)}x": 0.0 for m in _FD_SWEEP_MULTIPLIERS}
         for layer_name in sample_layers:
-            layer_errs = _sweep_layer_fd_multipliers(
+            layer_errs, exact_backend = _sweep_layer_fd_multipliers(
                 target_model,
                 layer_name,
                 prefix_embeds,
@@ -1041,6 +1103,8 @@ def run_fd_ulp_sweep(model: nn.Module | None = None) -> dict[str, object]:
                 accepts_use_cache=accepts_use_cache,
             )
             per_layer[layer_name] = layer_errs
+            if exact_backend != "exact_dual_jvp":
+                fallback_backends[layer_name] = exact_backend
             for key, err in layer_errs.items():
                 if not math.isfinite(err) or not math.isfinite(worst_by_mult[key]):
                     worst_by_mult[key] = float("inf")
@@ -1049,16 +1113,29 @@ def run_fd_ulp_sweep(model: nn.Module | None = None) -> dict[str, object]:
 
         best = min(worst_by_mult, key=lambda key: worst_by_mult[key])
         best_err = worst_by_mult[best]
-        ok = math.isfinite(best_err) and best_err < 0.05  # noqa: PLR2004
+        ok = not fallback_backends and math.isfinite(best_err) and best_err < 0.05  # noqa: PLR2004
+        detail = f"best={best} worst={worst_by_mult} layers={per_layer}"
+        if fallback_backends:
+            detail = f"{detail} fallback_backends={fallback_backends}"
         return {
             "name": "fd_ulp_sweep",
             "status": "pass" if ok else "fail",
-            "detail": f"best={best} worst={worst_by_mult} layers={per_layer}",
+            "detail": detail,
         }
     finally:
         if owns_model:
             del target_model
             _reset_cuda_peak_memory()
+
+
+def _combined_output_tail(
+    stdout: str | None,
+    stderr: str | None,
+    *,
+    limit: int = 500,
+) -> str:
+    parts = [part.strip() for part in (stdout, stderr) if part and part.strip()]
+    return "\n".join(parts)[-limit:]
 
 
 def _run_smoke_item_triton_and_bench(out_dir: Path) -> dict[str, object]:
@@ -1070,7 +1147,7 @@ def _run_smoke_item_triton_and_bench(out_dir: Path) -> dict[str, object]:
         timeout=_SMOKE_SUBPROC_TIMEOUT_S,
     )
     if pytest_proc.returncode != 0:
-        err_tail = pytest_proc.stderr[-500:]
+        err_tail = _combined_output_tail(pytest_proc.stdout, pytest_proc.stderr)
         return {
             "name": "cuda_triton_tests_and_bench",
             "status": "fail",
@@ -1078,6 +1155,7 @@ def _run_smoke_item_triton_and_bench(out_dir: Path) -> dict[str, object]:
         }
     bench_configs = ((32768, 32, "bench_32k_k32"), (128000, 64, "bench_128k_k64"))
     for vocab_size, probes, stem in bench_configs:
+        json_out = out_dir / f"{stem}.json"
         proc = subprocess.run(  # noqa: S603
             [
                 sys.executable,
@@ -1092,7 +1170,7 @@ def _run_smoke_item_triton_and_bench(out_dir: Path) -> dict[str, object]:
                 "--chunk-size",
                 "4096",
                 "--json-out",
-                str(out_dir / f"{stem}.json"),
+                str(json_out),
                 "--md-out",
                 str(out_dir / f"{stem}.md"),
             ],
@@ -1102,10 +1180,28 @@ def _run_smoke_item_triton_and_bench(out_dir: Path) -> dict[str, object]:
             timeout=_SMOKE_SUBPROC_TIMEOUT_S,
         )
         if proc.returncode != 0:
+            err_tail = _combined_output_tail(proc.stdout, proc.stderr)
             return {
                 "name": "cuda_triton_tests_and_bench",
                 "status": "fail",
-                "detail": f"benchmark_triton {stem} failed (rc={proc.returncode}).",
+                "detail": f"benchmark_triton {stem} failed (rc={proc.returncode}): {err_tail}",
+            }
+        payload = _load_json_dict(json_out)
+        if payload is None:
+            return {
+                "name": "cuda_triton_tests_and_bench",
+                "status": "fail",
+                "detail": f"benchmark_triton {stem} wrote missing or invalid JSON: {json_out}",
+            }
+        if payload.get("triton_active") is not True or payload.get("parity_ok") is not True:
+            return {
+                "name": "cuda_triton_tests_and_bench",
+                "status": "fail",
+                "detail": (
+                    f"benchmark_triton {stem} failed strict check: "
+                    f"triton_active={payload.get('triton_active')!r} "
+                    f"parity_ok={payload.get('parity_ok')!r}"
+                ),
             }
     return {
         "name": "cuda_triton_tests_and_bench",
@@ -1235,6 +1331,25 @@ def _write_dry_run_eval_records(
         )
 
 
+def _require_requested_eval_scores(
+    scores: EvalScores,
+    tasks: Sequence[str],
+    *,
+    label: str,
+) -> None:
+    missing: list[str] = []
+    if "gsm8k" in tasks and scores.gsm8k_acc is None:
+        missing.append("gsm8k")
+    if "humaneval" in tasks and scores.humaneval_pass1 is None:
+        missing.append("humaneval")
+    if missing:
+        msg = (
+            f"Live lm_eval for {label!r} returned None for requested task(s): "
+            f"{', '.join(missing)} (raw_files={scores.raw_files!r})."
+        )
+        raise RuntimeError(msg)
+
+
 def _eval_and_write_live_record(
     spec: V030StudySpec,
     evals_dir: Path,
@@ -1279,14 +1394,16 @@ def _eval_and_write_live_record(
             ),
             default_backend=model_backend,
         )
+        eval_tasks = ("gsm8k", "humaneval")
         scores = run_lm_eval(
             model_args=model_args,
             output_dir=evals_dir / f"raw_{spec.study_id}",
-            tasks=("gsm8k", "humaneval"),
+            tasks=eval_tasks,
             eval_bin=eval_bin,
             model_backend=resolved_backend,
             dry_run=False,
         )
+        _require_requested_eval_scores(scores, eval_tasks, label=spec.study_id)
         gsm_val = scores.gsm8k_acc
         hum_val = scores.humaneval_pass1
 
@@ -1332,14 +1449,16 @@ def _eval_and_write_anchor(evals_dir: Path, *, eval_bin: str, model_backend: str
         anchor_spec,
         default_backend=model_backend,
     )
+    eval_tasks = ("gsm8k", "humaneval")
     scores = run_lm_eval(
         model_args=model_args,
         output_dir=evals_dir / "raw_anchor",
-        tasks=("gsm8k", "humaneval"),
+        tasks=eval_tasks,
         eval_bin=eval_bin,
         model_backend=resolved_backend,
         dry_run=False,
     )
+    _require_requested_eval_scores(scores, eval_tasks, label="bf16-anchor")
     write_eval_record(
         anchor_path,
         {
@@ -1532,7 +1651,7 @@ def run_v030_batch(  # noqa: C901, PLR0912, PLR0913, PLR0915
                     still_needed = _repos_needed_after(
                         selected_specs[idx + 1 :],
                         current_track=spec.track,
-                        has_cached_instruct_a=anchor_cache_npz.is_file(),
+                        has_cached_instruct_a=_has_complete_anchor_cache(anchor_cache_npz),
                     )
                     for repo_id in {spec.model_a.repo_or_path, spec.model_b.repo_or_path}:
                         if repo_id not in still_needed:
@@ -1551,7 +1670,16 @@ def run_v030_batch(  # noqa: C901, PLR0912, PLR0913, PLR0915
                         eval_bin=opts.eval_bin,
                         model_backend=opts.model_backend,
                     )
-                manifest = build_atlas_bundle(completed_dirs, atlas_dir)
+                bundle_dirs = (
+                    _discover_completed_report_dirs(
+                        reports_root,
+                        evals_dir,
+                        dry_run=dry_run,
+                        require_eval_record=require_eval_record,
+                    )
+                    or completed_dirs
+                )
+                manifest = build_atlas_bundle(bundle_dirs, atlas_dir)
                 atlas_manifest_path = atlas_dir / "manifest.json"
                 leaderboard_path = atlas_dir / "leaderboard.json"
                 build_leaderboard(
@@ -1561,6 +1689,7 @@ def run_v030_batch(  # noqa: C901, PLR0912, PLR0913, PLR0915
                     anchor_model=QWEN7B_INSTRUCT_ID,
                     gpu=_resolve_gpu_label(opts.gpu_label, dry_run=dry_run),
                     update_checksums=True,
+                    allow_dry_run=dry_run,
                 )
                 verified_checksum_count = verify_sha256sums(atlas_dir / "SHA256SUMS.txt", atlas_dir)
                 for entry in manifest.studies:

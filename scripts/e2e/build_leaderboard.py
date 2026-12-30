@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import logging
 import math
 import os
 import re
@@ -15,6 +16,8 @@ from pathlib import Path
 from typing import Final, cast
 
 from manifolddiff.io.schema import SCHEMA_VERSION
+
+logger = logging.getLogger(__name__)
 
 SAFE_STUDY_ID_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 VALID_FAMILIES: Final[frozenset[str]] = frozenset({"quantization", "lineage"})
@@ -405,6 +408,8 @@ def update_sha256sums_with_file(sums_file: Path, target_file: Path, base_dir: Pa
 def _resolve_anchor_eval(
     evals_dir: Path | None,
     anchor_eval_path: Path | None,
+    *,
+    allow_dry_run: bool = False,
 ) -> Mapping[str, object] | None:
     resolved = anchor_eval_path
     if resolved is None and evals_dir is not None:
@@ -412,25 +417,51 @@ def _resolve_anchor_eval(
         if candidate.is_file():
             resolved = candidate
     if resolved is not None and resolved.is_file():
-        return _load_json_object(resolved)
+        payload = _load_json_object(resolved)
+        if not allow_dry_run and payload.get("dry_run") is True:
+            logger.warning("Skipping dry-run anchor eval record in live mode: %s", resolved)
+            return None
+        return payload
     return None
 
 
-def _collect_study_entries(
+def _load_manifest_study_ids(atlas_dir: Path) -> set[str] | None:
+    manifest_path = atlas_dir / "manifest.json"
+    if not manifest_path.is_file():
+        return None
+    manifest = _load_json_object(manifest_path)
+    studies = manifest.get("studies")
+    if not isinstance(studies, list):
+        return None
+    study_ids: set[str] = set()
+    for item in cast("list[object]", studies):
+        if isinstance(item, Mapping):
+            sid = cast("Mapping[str, object]", item).get("study_id")
+            if isinstance(sid, str):
+                study_ids.add(sid)
+    return study_ids
+
+
+def _collect_study_entries(  # noqa: PLR0913
     atlas_dir: Path,
     evals_dir: Path | None,
     *,
     anchor_ppl: float | None,
     anchor_gsm8k: float | None,
     anchor_humaneval: float | None,
+    allow_dry_run: bool = False,
 ) -> list[dict[str, object]]:
     if evals_dir is None or not evals_dir.is_dir():
         return []
+    manifest_study_ids = _load_manifest_study_ids(atlas_dir)
     collected: list[dict[str, object]] = []
     for eval_file in sorted(evals_dir.glob("*.json")):
         if eval_file.name == "anchor.json":
             continue
         eval_rec = _load_json_object(eval_file)
+        if not allow_dry_run and eval_rec.get("dry_run") is True:
+            logger.warning("Skipping dry-run eval record in live mode: %s", eval_file.name)
+            continue
         raw_sid = eval_rec.get("study_id")
         if raw_sid is not None and not isinstance(raw_sid, str):
             msg = f"Eval file {eval_file} has non-string study_id: {raw_sid!r}."
@@ -438,10 +469,20 @@ def _collect_study_entries(
         eval_sid = _validate_study_id(raw_sid or eval_file.stem)
         if eval_sid is None:
             continue
+        if manifest_study_ids is not None and eval_sid not in manifest_study_ids:
+            logger.warning(
+                "Skipping stale eval record %s not present in atlas manifest.",
+                eval_file.name,
+            )
+            continue
         summary_path = atlas_dir / eval_sid / "summary.json"
         if not summary_path.is_file():
-            msg = f"Missing study summary for eval record {eval_file.name}: {summary_path}"
-            raise FileNotFoundError(msg)
+            logger.warning(
+                "Skipping stale eval record %s with missing study summary: %s",
+                eval_file.name,
+                summary_path,
+            )
+            continue
         summary = _load_json_object(summary_path)
         collected.append(
             _extract_study_entry(
@@ -464,6 +505,7 @@ def build_leaderboard(  # noqa: PLR0913
     gpu: str = "NVIDIA A100-SXM4-80GB",
     anchor_eval_path: Path | None = None,
     update_checksums: bool = True,
+    allow_dry_run: bool = False,
 ) -> dict[str, object]:
     """Compile study summaries and downstream eval JSONs into schema-exact ``leaderboard.json``."""
     if not anchor_model.strip():
@@ -473,7 +515,11 @@ def build_leaderboard(  # noqa: PLR0913
         msg = "gpu must be non-empty."
         raise ValueError(msg)
 
-    anchor_eval = _resolve_anchor_eval(evals_dir, anchor_eval_path)
+    anchor_eval = _resolve_anchor_eval(
+        evals_dir,
+        anchor_eval_path,
+        allow_dry_run=allow_dry_run,
+    )
     entries: list[dict[str, object]] = []
     anchor_ppl: float | None = None
     anchor_gsm8k: float | None = None
@@ -492,6 +538,7 @@ def build_leaderboard(  # noqa: PLR0913
             anchor_ppl=anchor_ppl,
             anchor_gsm8k=anchor_gsm8k,
             anchor_humaneval=anchor_humaneval,
+            allow_dry_run=allow_dry_run,
         )
     )
     entries.sort(
@@ -561,6 +608,11 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Do not append leaderboard.json to <atlas-dir>/SHA256SUMS.txt.",
     )
+    parser.add_argument(
+        "--allow-dry-run",
+        action="store_true",
+        help="Allow synthetic dry_run=true eval records (disabled by default for live safety).",
+    )
     return parser.parse_args(argv)
 
 
@@ -575,6 +627,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         gpu=str(args.gpu),
         anchor_eval_path=args.anchor_eval,
         update_checksums=not bool(args.no_update_checksums),
+        allow_dry_run=bool(args.allow_dry_run),
     )
     entries = cast("list[object]", dataset["entries"])
     corrs = cast("dict[str, float | None]", dataset["correlations"])

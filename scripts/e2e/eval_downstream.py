@@ -45,7 +45,7 @@ _SCRUB_EXACT_KEYS: Final[frozenset[str]] = frozenset(
         "CLOUDFLARE_API_TOKEN",
     }
 )
-_SCRUB_PREFIXES: Final[tuple[str, ...]] = ("E2E_", "R2_")
+_SCRUB_PREFIXES: Final[tuple[str, ...]] = ("E2E_", "R2_", "CLOUDFLARE_", "AWS_")
 _SAFE_TASK_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
 
@@ -76,8 +76,8 @@ def scrub_eval_env(env: Mapping[str, str] | None = None) -> dict[str, str]:
     """Return a copy of ``env`` with all cloud, HF, R2, and E2E secrets removed.
 
     Strips ``E2E_*`` (including ``E2E_API_KEY``, ``E2E_AUTH_TOKEN``, ``E2E_PROJECT_ID``,
-    ``E2E_NODE_ID``), ``HF_TOKEN``, ``HUGGING_FACE_HUB_TOKEN``, ``R2_*``, and
-    ``CLOUDFLARE_API_TOKEN`` case-insensitively without mutating the source mapping.
+    ``E2E_NODE_ID``), ``HF_TOKEN``, ``HUGGING_FACE_HUB_TOKEN``, ``R2_*``, ``CLOUDFLARE_*``,
+    and ``AWS_*`` case-insensitively without mutating the source mapping.
     """
     source = os.environ if env is None else env
     cleaned: dict[str, str] = {}
@@ -472,8 +472,11 @@ def run_lm_eval(  # noqa: PLR0913
             timeout=opts.timeout_s,
         )
         if proc.returncode != 0:
-            stderr_tail = proc.stderr[-1000:] if proc.stderr else ""
-            msg = f"lm_eval task {task!r} exited with status {proc.returncode}: {stderr_tail}"
+            output_parts = [
+                part.strip() for part in (proc.stdout, proc.stderr) if part and part.strip()
+            ]
+            combined_tail = "\n".join(output_parts)[-1000:]
+            msg = f"lm_eval task {task!r} exited with status {proc.returncode}: {combined_tail}"
             raise RuntimeError(msg)
 
         parsed = parse_lm_eval_results(task_out)

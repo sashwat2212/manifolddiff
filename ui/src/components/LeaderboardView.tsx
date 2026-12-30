@@ -444,14 +444,14 @@ export function LeaderboardView({
             )}
           </div>
           <div className="mt-0.5 font-mono text-[10px] text-[var(--text-muted)]">
-            extrinsic perplexity baseline
+            extrinsic perplexity baseline (quantization variants)
           </div>
         </div>
 
         <div className="border-b border-[var(--border-subtle)] px-4 py-3 lg:border-r lg:border-b-0">
           <div className="flex items-center gap-1.5 font-mono text-[10px] font-medium uppercase tracking-wider text-[var(--text-muted)]">
             <span className="h-1.5 w-1.5 rounded-full bg-[var(--signal-msa)]" />
-            <span>d_SR vs. GSM8K</span>
+            <span>Peak d_SR vs. GSM8K</span>
           </div>
           <div className="mt-1 font-mono text-lg font-semibold tabular-nums text-[var(--text-primary)]">
             {formatCorrelationPair(
@@ -460,7 +460,7 @@ export function LeaderboardView({
             )}
           </div>
           <div className="mt-0.5 font-mono text-[10px] text-[var(--text-muted)]">
-            intrinsic Fisher-Rao pullback metric
+            intrinsic Fisher-Rao pullback (quantization variants)
           </div>
         </div>
 

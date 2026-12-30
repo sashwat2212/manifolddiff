@@ -443,8 +443,12 @@ describe('formatLeaderboardShareCardModel', () => {
     const full = formatLeaderboardShareCardModel(makeLeaderboardDataset());
     expect(full.scatterMode).toBe('gsm8k');
     expect(full.correlations[0]?.value).toBe('r=-0.41 · ρ=-0.35');
+    expect(full.correlations[0]?.sublabel).toContain('(quantization variants)');
     expect(full.correlations[1]?.value).toBe('r=-0.94 · ρ=-0.89');
+    expect(full.correlations[1]?.sublabel).toContain('(quantization variants)');
     expect(full.rows).toHaveLength(3);
+    expect(full.rows[0]?.peakDsrRaw).toBeCloseTo(0.9676, 4);
+    expect(full.rows[1]?.peakDsrRaw).toBeCloseTo(0.684, 4);
     expect(full.overflowCount).toBe(0);
     expect(JSON.stringify(full)).not.toMatch(/NaN|undefined/);
 
@@ -557,6 +561,34 @@ describe('Canvas2D PNG plate renderers', () => {
     expect(allText).toContain('Qwen/Qwen2.5-7B-Instruct');
     expect(allText).toContain('awq-w4a16');
     expect(allText).toContain('r=-0.94');
+    expect(allText).toContain('Peak d_SR vs. GSM8K Accuracy (%)');
+    expect(allText).toContain('Peak Pullback Distance (d_SR) →');
+    expect(allText).toContain('(quantization variants)');
+    expect(allText).not.toContain('Mean d_SR vs. GSM8K');
     expect(allText).not.toMatch(/\bNaN\b|\bundefined\b/);
+  });
+
+  it('plots peak_msa_distance (not mean_msa_distance) on the leaderboard scatter x-axis', async () => {
+    const env = installCanvasMocks();
+    activeRestore = env.restore;
+
+    const entry = makeLeaderboardEntry({
+      variant: 'peak-check',
+      mean_msa_distance: 0.1,
+      peak_msa_distance: 0.85,
+      gsm8k_acc: 50.0,
+    });
+    await renderLeaderboardShareCard(makeLeaderboardDataset([entry]));
+
+    // Scatter plot area is box.x + 84 to box.x + box.w - 38 (x in [1472, 2266])
+    const scatterPlotX = LEADERBOARD_CARD_LAYOUT.scatterPanel.x + 84;
+    const scatterPlotW = LEADERBOARD_CARD_LAYOUT.scatterPanel.w - 122;
+    const expectedPx = scatterPlotX + 0.85 * scatterPlotW;
+
+    const dotArcs = env.calls.filter(
+      (c) => c.op === 'arc' && Number(c.args[2]) === 11,
+    );
+    expect(dotArcs).toHaveLength(1);
+    expect(Number(dotArcs[0]?.args[0])).toBeCloseTo(expectedPx, 1);
   });
 });

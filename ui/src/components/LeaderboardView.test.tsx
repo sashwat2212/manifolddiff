@@ -115,6 +115,8 @@ describe('LeaderboardView (SSR markup)', () => {
     expect(html).toContain('NVIDIA A100-SXM4-80GB');
     expect(html).toContain('r=-0.41');
     expect(html).toContain('r=-0.94');
+    expect(html).toContain('extrinsic perplexity baseline (quantization variants)');
+    expect(html).toContain('intrinsic Fisher-Rao pullback (quantization variants)');
     expect(html).toContain('WikiText-2 PPL vs. GSM8K');
     expect(html).toContain('Peak Fisher-Rao d_SR vs. GSM8K');
     expect(html).toContain('Export Leaderboard PNG');

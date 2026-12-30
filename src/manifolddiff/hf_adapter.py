@@ -542,7 +542,7 @@ def _configure_compressed_tensors(  # noqa: PLR0913
 
     if spec.device_map is not None:
         from_pretrained_kwargs["device_map"] = spec.device_map
-    elif resolved_device == "cuda":
+    elif resolved_device.startswith("cuda"):
         from_pretrained_kwargs["device_map"] = "auto"
 
     skip_to_device = (not dequantized) or ("device_map" in from_pretrained_kwargs)
@@ -562,7 +562,7 @@ def _set_default_device_map(
 ) -> None:
     if spec.device_map is not None:
         from_pretrained_kwargs["device_map"] = spec.device_map
-    elif resolved_device == "cuda":
+    elif resolved_device.startswith("cuda"):
         from_pretrained_kwargs["device_map"] = "auto"
 
 
@@ -1084,6 +1084,11 @@ def _has_quantized_modules(model: nn.Module) -> bool:
             or getattr(mod, "weight_packed", None) is not None
         ):
             return True
+        weight = getattr(mod, "weight", None)
+        if isinstance(weight, torch.Tensor) and (
+            not weight.is_floating_point() or "float8" in str(weight.dtype)
+        ):
+            return True
     return False
 
 
@@ -1515,13 +1520,15 @@ def _build_prompt_calibration_inputs(  # noqa: PLR0913
     transformers_mod = _import_optional("transformers", "Tokenizing calibration prompts")
     auto_tok = _require_attr(transformers_mod, "AutoTokenizer")
     from_pretrained = cast("Callable[..., object]", _require_attr(auto_tok, "from_pretrained"))
+    tok_kwargs: dict[str, object] = {
+        "revision": spec.revision,
+        "trust_remote_code": spec.policy.trust_remote_code,
+    }
+    if spec.gguf_file is not None:
+        tok_kwargs["gguf_file"] = spec.gguf_file
     tokenizer = cast(
         "Callable[..., object]",
-        from_pretrained(
-            spec.repo_or_path,
-            revision=spec.revision,
-            trust_remote_code=spec.policy.trust_remote_code,
-        ),
+        from_pretrained(spec.repo_or_path, **tok_kwargs),
     )
 
     emb_param = next(
@@ -1968,7 +1975,7 @@ def diff_hf_models(  # noqa: PLR0913
     task_hint: TaskMode = "causal-lm" if engine == "statistical" else "auto"
     use_real_prompts = model_loader is None
     cache_paths = _cache_file_paths(Path(cache_model_a)) if cache_model_a is not None else None
-    if cache_paths is not None and cache_paths[0].is_file() and cache_paths[1].is_file():
+    if cache_paths is not None and all(path.is_file() for path in cache_paths):
         return _run_hf_diff_cached_a(
             spec_a,
             spec_b,

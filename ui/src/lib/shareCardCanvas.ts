@@ -104,7 +104,7 @@ export interface LeaderboardRowViewModel {
   peakDsr: string;
   gap: string;
   meanCkaRaw: number;
-  meanDsrRaw: number;
+  peakDsrRaw: number;
   gsm8kRaw: number | null;
 }
 
@@ -377,7 +377,7 @@ export function formatLeaderboardShareCardModel(
     peakDsr: fmtFixed(entry.peak_msa_distance, 3),
     gap: fmtFixed(entry.max_divergence_gap, 3, true),
     meanCkaRaw: finiteOrNull(entry.mean_cka) ?? 0,
-    meanDsrRaw: finiteOrNull(entry.mean_msa_distance) ?? 0,
+    peakDsrRaw: finiteOrNull(entry.peak_msa_distance) ?? 0,
     gsm8kRaw: finiteOrNull(entry.gsm8k_acc),
   }));
 
@@ -396,16 +396,16 @@ export function formatLeaderboardShareCardModel(
           dataset.correlations.ppl_vs_gsm8k_pearson,
           dataset.correlations.ppl_vs_gsm8k_spearman,
         ),
-        sublabel: 'extrinsic perplexity baseline',
+        sublabel: 'extrinsic perplexity baseline (quantization variants)',
         highlight: false,
       },
       {
-        label: 'd_SR vs. GSM8K CORRELATION',
+        label: 'PEAK d_SR vs. GSM8K CORRELATION',
         value: formatCorrPair(
           dataset.correlations.d_sr_vs_gsm8k_pearson,
           dataset.correlations.d_sr_vs_gsm8k_spearman,
         ),
-        sublabel: 'intrinsic Fisher-Rao pullback metric',
+        sublabel: 'intrinsic Fisher-Rao pullback (quantization variants)',
         highlight: true,
       },
     ],
@@ -974,7 +974,7 @@ function drawLeaderboardScatter(
   ctx.fillStyle = SHARE_CARD_PALETTE.ink;
   ctx.textBaseline = 'top';
   ctx.fillText(
-    isGsm ? 'Mean d_SR vs. GSM8K Accuracy (%)' : 'Mean Linear CKA vs. Mean d_SR',
+    isGsm ? 'Peak d_SR vs. GSM8K Accuracy (%)' : 'Mean Linear CKA vs. Peak d_SR',
     box.x + 28,
     box.y + 24,
   );
@@ -998,13 +998,13 @@ function drawLeaderboardScatter(
   const plotted = model.rows.filter((r) => (isGsm ? r.gsm8kRaw !== null : true));
   const yValues = isGsm
     ? plotted.map((r) => r.gsm8kRaw ?? 0)
-    : plotted.map((r) => r.meanDsrRaw);
+    : plotted.map((r) => r.peakDsrRaw);
   const yMin = isGsm ? Math.max(0, Math.floor((Math.min(...yValues, 0) - 5) / 10) * 10) : 0;
   const yMax = isGsm ? Math.min(100, Math.ceil((Math.max(...yValues, 100) + 5) / 10) * 10) : 1;
   const ySpan = Math.max(yMax - yMin, 1e-6);
 
   const xValues = isGsm
-    ? plotted.map((r) => r.meanDsrRaw)
+    ? plotted.map((r) => r.peakDsrRaw)
     : plotted.map((r) => r.meanCkaRaw);
   const xMin = isGsm ? 0 : Math.min(0.5, Math.min(...xValues, 0.5));
   const xMax = 1;
@@ -1043,7 +1043,7 @@ function drawLeaderboardScatter(
   ctx.textAlign = 'center';
   ctx.textBaseline = 'top';
   ctx.fillText(
-    isGsm ? 'Mean Pullback Distance (d_SR) →' : 'Mean Linear CKA →',
+    isGsm ? 'Peak Pullback Distance (d_SR) →' : 'Mean Linear CKA →',
     plot.x + plot.w / 2,
     plot.y + plot.h + 38,
   );
@@ -1051,8 +1051,8 @@ function drawLeaderboardScatter(
   // Data points
   ctx.font = `600 15px ${MONO_FONT}`;
   for (const row of plotted) {
-    const xRaw = isGsm ? row.meanDsrRaw : row.meanCkaRaw;
-    const yRaw = isGsm ? (row.gsm8kRaw ?? 0) : row.meanDsrRaw;
+    const xRaw = isGsm ? row.peakDsrRaw : row.meanCkaRaw;
+    const yRaw = isGsm ? (row.gsm8kRaw ?? 0) : row.peakDsrRaw;
     const px = plot.x + Math.min(Math.max((xRaw - xMin) / xSpan, 0), 1) * plot.w;
     const py = plot.y + (1 - Math.min(Math.max((yRaw - yMin) / ySpan, 0), 1)) * plot.h;
     const dotColor =

@@ -63,10 +63,13 @@ from scripts.e2e.run_atlas_batch import (
 )
 from scripts.e2e.run_atlas_batch import main as batch_main
 from scripts.e2e.run_v030_quant_study import (
+    DEFAULT_MAX_RUNTIME_S,
     QWEN7B_INSTRUCT_ID,
     V030_STUDY_IDS,
     V030_STUDY_SPECS,
     RuntimeWatchdog,
+    _eval_and_write_live_record,  # pyright: ignore[reportPrivateUsage]
+    _run_smoke_item_triton_and_bench,  # pyright: ignore[reportPrivateUsage]
     prune_hf_cache_for_repo,
     resolve_lm_eval_backend_and_args,
     run_fd_ulp_sweep,
@@ -2335,3 +2338,365 @@ def test_fd_ulp_sweep_handles_coprime_vocab_zero_prefix_broken_emb_and_no_use_ca
     assert res_min["status"] == "pass"
     assert minimal_model.seen_seq_lens
     assert all(seq_len >= 16 for seq_len in minimal_model.seen_seq_lens)
+
+
+def test_fd_ulp_sweep_fails_closed_on_exact_dual_jvp_fallback() -> None:
+    class _NoForwardADLayer(nn.Module):
+        def __init__(self, d_model: int = 16) -> None:
+            super().__init__()
+            self.proj = nn.Linear(d_model, d_model, bias=False)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            _, tangent = cast(
+                "tuple[torch.Tensor, torch.Tensor | None]",
+                getattr(torch.autograd.forward_ad, "unpack_dual")(x),  # noqa: B009
+            )
+            if tangent is not None:
+                msg = "simulated forward_ad NotImplementedError"
+                raise NotImplementedError(msg)
+            return cast("torch.Tensor", self.proj(x))
+
+    class _FallbackQwen(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.config = SimpleNamespace(hidden_size=16)
+            self.model = nn.Module()
+            self.model.layers = nn.ModuleList([_NoForwardADLayer(16)])
+
+        def forward(self, inputs_embeds: torch.Tensor, *, use_cache: bool = False) -> object:
+            _ = use_cache
+            layers = cast("nn.ModuleList", self.model.layers)
+            return SimpleNamespace(last_hidden_state=layers[0](inputs_embeds))
+
+    res = run_fd_ulp_sweep(_FallbackQwen().to(torch.bfloat16).eval())
+    assert res["name"] == "fd_ulp_sweep"
+    assert res["status"] == "fail"
+    detail = str(res["detail"])
+    assert "central_fd" in detail
+    assert "inf" in detail
+
+
+def test_v030_multi_track_preserves_manifest_and_leaderboard_rejects_dry_run(
+    tmp_path: Path,
+) -> None:
+    out_dir = tmp_path / "multi_track_out"
+    track1_ids = [spec.study_id for spec in V030_STUDY_SPECS if spec.track == 1]
+    track2_ids = [spec.study_id for spec in V030_STUDY_SPECS if spec.track == 2]
+    assert len(track1_ids) == 7
+    assert len(track2_ids) == 4
+
+    # Run Track 1, then Track 2 into the SAME --out directory.
+    res1 = run_v030_batch(
+        out_dir=out_dir,
+        study_ids=track1_ids,
+        dry_run=True,
+        allow_poweroff_fallback=False,
+    )
+    assert len(res1.completed_studies) == 7
+
+    res2 = run_v030_batch(
+        out_dir=out_dir,
+        study_ids=track2_ids,
+        dry_run=True,
+        allow_poweroff_fallback=False,
+    )
+    assert len(res2.completed_studies) == 4
+    assert res2.atlas_manifest_path is not None
+    assert res2.leaderboard_path is not None
+
+    manifest = AtlasManifest.model_validate_json(
+        res2.atlas_manifest_path.read_text(encoding="utf-8")
+    )
+    assert manifest.study_count == 11
+    assert {entry.study_id for entry in manifest.studies} == set(V030_STUDY_IDS)
+
+    atlas_dir = out_dir / "atlas"
+    assert verify_sha256sums(atlas_dir / "SHA256SUMS.txt", atlas_dir) > 0
+    for entry in manifest.studies:
+        study_atlas_dir = atlas_dir / entry.study_id
+        assert verify_sha256sums(study_atlas_dir / "SHA256SUMS.txt", study_atlas_dir) > 0
+
+    lb_dry = json.loads(res2.leaderboard_path.read_text(encoding="utf-8"))
+    assert len(lb_dry["entries"]) == 12
+
+    # In live mode (allow_dry_run=False), dry_run=true eval JSONs & anchor MUST be rejected,
+    # and stale eval JSONs whose study is absent from atlas_dir MUST be skipped cleanly.
+    stale_eval = {
+        "study_id": "stale-uncompiled-study",
+        "variant": "stale-var",
+        "family": "quantization",
+        "bits": 4.0,
+        "vram_gb": 5.0,
+        "wikitext2_ppl": 6.5,
+        "gsm8k_acc": 75.0,
+        "humaneval_pass1": 65.0,
+        "notes": "stale",
+        "dry_run": False,
+    }
+    (out_dir / "evals" / "stale-uncompiled-study.json").write_text(
+        json.dumps(stale_eval),
+        encoding="utf-8",
+    )
+    live_lb_path = tmp_path / "live_leaderboard.json"
+    live_dataset = build_leaderboard(
+        atlas_dir=atlas_dir,
+        evals_dir=out_dir / "evals",
+        out_path=live_lb_path,
+        update_checksums=False,
+        allow_dry_run=False,
+    )
+    assert live_dataset["entries"] == []
+
+    # Writing one live eval record + live anchor produces exactly 2 entries (rejecting dry-run).
+    live_anchor = {
+        "variant": "bf16-anchor",
+        "family": "quantization",
+        "bits": 16.0,
+        "vram_gb": 15.2,
+        "wikitext2_ppl": 6.0,
+        "gsm8k_acc": 89.0,
+        "humaneval_pass1": 80.0,
+        "notes": "live anchor",
+        "dry_run": False,
+    }
+    live_study = {
+        "study_id": track1_ids[0],
+        "variant": "nf4-bnb",
+        "family": "quantization",
+        "bits": 4.0,
+        "vram_gb": 5.4,
+        "wikitext2_ppl": 6.4,
+        "gsm8k_acc": 80.0,
+        "humaneval_pass1": 72.0,
+        "notes": "live study",
+        "dry_run": False,
+    }
+    (out_dir / "evals" / "anchor.json").write_text(json.dumps(live_anchor), encoding="utf-8")
+    (out_dir / "evals" / f"{track1_ids[0]}.json").write_text(
+        json.dumps(live_study), encoding="utf-8"
+    )
+    live_dataset2 = build_leaderboard(
+        atlas_dir=atlas_dir,
+        evals_dir=out_dir / "evals",
+        out_path=live_lb_path,
+        update_checksums=False,
+        allow_dry_run=False,
+    )
+    entries2 = cast("list[dict[str, object]]", live_dataset2["entries"])
+    assert len(entries2) == 2
+    assert {e["study_id"] for e in entries2} == {None, track1_ids[0]}
+
+
+def test_v030_prune_requires_all_three_anchor_cache_files(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    study_ids = [V030_STUDY_IDS[0], V030_STUDY_IDS[1]]
+    pruned_repos: list[str] = []
+
+    def _fake_prune(repo_id: str, *, hf_home: Path | None = None) -> int:
+        _ = hf_home
+        pruned_repos.append(repo_id)
+        return 123
+
+    def _fake_diff_partial(
+        spec_a: HFModelSpec,
+        spec_b: HFModelSpec,
+        **kwargs: object,
+    ) -> object:
+        sid = str(kwargs["study_id"])
+        cache_path = kwargs.get("cache_model_a")
+        if isinstance(cache_path, Path) and sid == study_ids[0]:
+            # Only create .npz and .meta.json (missing .inputs.npz) on first scenario.
+            cache_path.write_bytes(b"npz")
+            cache_path.with_suffix(".meta.json").write_text("{}", encoding="utf-8")
+        return _make_mock_diff_report(sid, spec_a, spec_b)
+
+    monkeypatch.setattr("scripts.e2e.run_v030_quant_study.prune_hf_cache_for_repo", _fake_prune)
+    monkeypatch.setattr("scripts.e2e.run_v030_quant_study.diff_hf_models", _fake_diff_partial)
+
+    out_partial = tmp_path / "partial_cache"
+    run_v030_batch(
+        out_dir=out_partial,
+        study_ids=study_ids,
+        dry_run=False,
+        skip_eval=True,
+        skip_prune=False,
+        allow_no_killswitch=True,
+    )
+    # After study 0, QWEN7B_INSTRUCT_ID is still needed for study 1 because .inputs.npz is missing.
+    # It is only pruned after study 1 completes (once, at the end).
+    assert pruned_repos.count(QWEN7B_INSTRUCT_ID) == 1
+
+    # Now write all 3 cache files on study 0: QWEN7B_INSTRUCT_ID can be pruned right after study 0.
+    pruned_repos.clear()
+
+    def _fake_diff_complete(
+        spec_a: HFModelSpec,
+        spec_b: HFModelSpec,
+        **kwargs: object,
+    ) -> object:
+        sid = str(kwargs["study_id"])
+        cache_path = kwargs.get("cache_model_a")
+        if isinstance(cache_path, Path) and sid == study_ids[0]:
+            cache_path.write_bytes(b"npz")
+            cache_path.with_suffix(".meta.json").write_text("{}", encoding="utf-8")
+            cache_path.with_suffix(".inputs.npz").write_bytes(b"inputs")
+        return _make_mock_diff_report(sid, spec_a, spec_b)
+
+    monkeypatch.setattr("scripts.e2e.run_v030_quant_study.diff_hf_models", _fake_diff_complete)
+    out_complete = tmp_path / "complete_cache"
+    run_v030_batch(
+        out_dir=out_complete,
+        study_ids=study_ids,
+        dry_run=False,
+        skip_eval=True,
+        skip_prune=False,
+        allow_no_killswitch=True,
+    )
+    # Pruned immediately after study 0 (since cache is complete) and attempted again after study 1.
+    assert pruned_repos[0] == QWEN7B_INSTRUCT_ID
+
+
+def test_smoke_triton_and_bench_hardening(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import subprocess as sp  # noqa: PLC0415
+
+    # _run_smoke_item_triton_and_bench includes combined stdout+stderr on failure and enforces
+    # triton_active=True and parity_ok=True.
+    def _fake_pytest_fail(*_args: object, **_kwargs: object) -> sp.CompletedProcess[str]:
+        return sp.CompletedProcess(
+            args=["pytest"],
+            returncode=1,
+            stdout="FAILED test_triton_chan",
+            stderr="stderr_note",
+        )
+
+    monkeypatch.setattr("scripts.e2e.run_v030_quant_study.subprocess.run", _fake_pytest_fail)
+    res_pyfail = _run_smoke_item_triton_and_bench(tmp_path / "smoke_pyfail")
+    assert res_pyfail["status"] == "fail"
+    assert "FAILED test_triton_chan" in str(res_pyfail["detail"])
+    assert "stderr_note" in str(res_pyfail["detail"])
+
+    smoke_dir = tmp_path / "smoke_triton_check"
+    smoke_dir.mkdir(parents=True)
+
+    def _make_bench_runner(*, triton_active: bool, parity_ok: bool) -> Callable[..., object]:
+        def _run(cmd: list[str], **_kwargs: object) -> sp.CompletedProcess[str]:
+            if "pytest" in cmd:
+                return sp.CompletedProcess(args=cmd, returncode=0, stdout="1 passed", stderr="")
+            json_idx = cmd.index("--json-out") + 1
+            Path(cmd[json_idx]).write_text(
+                json.dumps({"triton_active": triton_active, "parity_ok": parity_ok}),
+                encoding="utf-8",
+            )
+            return sp.CompletedProcess(args=cmd, returncode=0, stdout="ok", stderr="")
+
+        return _run
+
+    monkeypatch.setattr(
+        "scripts.e2e.run_v030_quant_study.subprocess.run",
+        _make_bench_runner(triton_active=False, parity_ok=True),
+    )
+    res_inactive = _run_smoke_item_triton_and_bench(smoke_dir)
+    assert res_inactive["status"] == "fail"
+    assert "triton_active=False" in str(res_inactive["detail"])
+
+    monkeypatch.setattr(
+        "scripts.e2e.run_v030_quant_study.subprocess.run",
+        _make_bench_runner(triton_active=True, parity_ok=True),
+    )
+    res_ok = _run_smoke_item_triton_and_bench(smoke_dir)
+    assert res_ok["status"] == "pass"
+
+
+def test_live_eval_none_score_scrubbing_and_runtime_headroom(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import subprocess as sp  # noqa: PLC0415
+
+    # 1. Runtime headroom & VRAM dequantization notes.
+    assert float(DEFAULT_MAX_RUNTIME_S) == pytest.approx(10800.0)
+    dequant_ids = {
+        "qwen7b-bf16-vs-fp8",
+        "qwen7b-bf16-vs-w4a16",
+        "qwen7b-bf16-vs-gguf-q4km",
+        "qwen7b-bf16-vs-gguf-q2k",
+    }
+    for spec in V030_STUDY_SPECS:
+        if spec.study_id in dequant_ids:
+            assert "peak eval vram" in spec.description.lower(), spec.study_id
+            assert "dequantized" in spec.description.lower(), spec.study_id
+
+    # 2. Secret scrubbing strips CLOUDFLARE_* and AWS_* prefixes case-insensitively.
+    cleaned = scrub_eval_env(
+        {
+            "CLOUDFLARE_ACCOUNT_ID": "acct-secret",
+            "cloudflare_api_key": "cf-secret",
+            "AWS_ACCESS_KEY_ID": "akia-secret",
+            "aws_secret_access_key": "aws-secret",
+            "PATH": "/usr/bin",
+        }
+    )
+    assert cleaned == {"PATH": "/usr/bin"}
+
+    # 3. run_lm_eval includes combined stdout + stderr tail on non-zero exit.
+    def _fake_fail_lm_eval(*_args: object, **_kwargs: object) -> sp.CompletedProcess[str]:
+        return sp.CompletedProcess(
+            args=["lm_eval"],
+            returncode=1,
+            stdout="STDOUT_CRASH_REASON",
+            stderr="STDERR_DETAIL",
+        )
+
+    monkeypatch.setattr("scripts.e2e.eval_downstream.subprocess.run", _fake_fail_lm_eval)
+    with pytest.raises(RuntimeError, match="STDOUT_CRASH_REASON") as exc_info:
+        run_lm_eval(
+            model_args="pretrained=org/m",
+            output_dir=tmp_path / "lm_eval_fail",
+            tasks=("gsm8k",),
+            eval_bin="lm_eval",
+            dry_run=False,
+        )
+    assert "STDERR_DETAIL" in str(exc_info.value)
+
+    # 4. _eval_and_write_live_record fails closed when gsm8k or humaneval returns None.
+    fake_tok = SimpleNamespace()
+
+    def _fake_tok_from_pretrained(*_args: object, **_kwargs: object) -> object:
+        return fake_tok
+
+    def _fake_load_model(*_args: object, **_kwargs: object) -> nn.Module:
+        return nn.Linear(4, 4)
+
+    def _fake_ppl(*_args: object, **_kwargs: object) -> float:
+        return 6.5
+
+    def _fake_none_lm_eval(**_kwargs: object) -> EvalScores:
+        return EvalScores(gsm8k_acc=80.0, humaneval_pass1=None, raw_files=("r.json",))
+
+    fake_transformers = SimpleNamespace(
+        AutoTokenizer=SimpleNamespace(from_pretrained=_fake_tok_from_pretrained)
+    )
+    real_import = importlib.import_module
+
+    def _fake_import(name: str, pkg: str | None = None) -> object:
+        return fake_transformers if name == "transformers" else real_import(name, pkg)
+
+    monkeypatch.setattr(importlib, "import_module", _fake_import)
+    monkeypatch.setattr("scripts.e2e.run_v030_quant_study.load_hf_model", _fake_load_model)
+    monkeypatch.setattr("scripts.e2e.run_v030_quant_study.compute_wikitext2_ppl", _fake_ppl)
+    monkeypatch.setattr("scripts.e2e.run_v030_quant_study.run_lm_eval", _fake_none_lm_eval)
+    evals_dir = tmp_path / "live_none_guard"
+    evals_dir.mkdir(parents=True)
+    with pytest.raises(RuntimeError, match="humaneval"):
+        _eval_and_write_live_record(
+            V030_STUDY_SPECS[0],
+            evals_dir,
+            eval_bin="lm_eval",
+            model_backend="vllm",
+        )
+    assert not (evals_dir / f"{V030_STUDY_SPECS[0].study_id}.json").exists()

@@ -19,7 +19,7 @@ const SHORT_NAMES: Record<string, string> = {
   'qwen7b-bf16-vs-nf4': '7B BF16 vs NF4',
   'qwen7b-bf16-vs-w8a8': '7B BF16 vs W8A8',
   'qwen7b-bf16-vs-fp8': '7B BF16 vs FP8',
-  'qwen7b-bf16-vs-w4a16': '7B BF16 vs W4A16 (AWQ)',
+  'qwen7b-bf16-vs-w4a16': '7B BF16 vs W4A16',
   'qwen7b-bf16-vs-gptq-int4': '7B BF16 vs GPTQ-4',
   'qwen7b-bf16-vs-gguf-q4km': '7B BF16 vs GGUF Q4_K_M',
   'qwen7b-bf16-vs-gguf-q2k': '7B BF16 vs GGUF Q2_K',
