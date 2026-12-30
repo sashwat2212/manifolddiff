@@ -8,6 +8,7 @@ import hashlib
 import importlib
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -24,6 +25,7 @@ from typing import TYPE_CHECKING, Final, Literal, Self, cast
 import torch
 from torch import nn
 from torch.autograd import forward_ad
+from torch.nn.attention import SDPBackend, sdpa_kernel
 
 from manifolddiff.api import DiffConfig, diff_modules
 from manifolddiff.engines.dispatcher import (
@@ -411,25 +413,42 @@ def _sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _load_json_dict(path: Path) -> dict[str, object] | None:
+    if not path.is_file():
+        return None
+    try:
+        payload = cast("object", json.loads(path.read_text(encoding="utf-8")))
+    except (OSError, ValueError):
+        return None
+    return cast("dict[str, object]", payload) if isinstance(payload, dict) else None
+
+
 def _is_study_completed(
     study_dir: Path,
     study_id: str,
     *,
     eval_record_path: Path | None = None,
+    dry_run: bool = False,
 ) -> bool:
-    marker_path = study_dir / COMPLETION_MARKER_NAME
-    layers_path = study_dir / "layers.parquet"
-    if not marker_path.is_file() or not layers_path.is_file():
+    if not (study_dir / "layers.parquet").is_file():
         return False
-    if eval_record_path is not None and not eval_record_path.is_file():
+    marker = _load_json_dict(study_dir / COMPLETION_MARKER_NAME)
+    if marker is None or marker.get("study_id") != study_id:
         return False
-    try:
-        payload = cast("object", json.loads(marker_path.read_text(encoding="utf-8")))
-    except (OSError, ValueError):
+    if not dry_run and marker.get("dry_run") is True:
         return False
-    return isinstance(payload, dict) and (
-        cast("dict[str, object]", payload).get("study_id") == study_id
-    )
+    if eval_record_path is not None:
+        eval_dict = _load_json_dict(eval_record_path)
+        if eval_dict is None or eval_dict.get("study_id") != study_id:
+            return False
+        if not dry_run and eval_dict.get("dry_run") is True:
+            return False
+    return True
+
+
+def _has_valid_live_anchor(anchor_path: Path) -> bool:
+    anchor = _load_json_dict(anchor_path)
+    return anchor is not None and anchor.get("dry_run") is not True
 
 
 def _write_completion_marker(study_dir: Path, study_id: str, *, dry_run: bool) -> Path:
@@ -516,6 +535,9 @@ class RuntimeWatchdog:
 
     def _on_sigterm(self, signum: int, _frame: FrameType | None) -> None:
         # Keep the signal handler async-signal-safe: no logging, locks, or network I/O here.
+        # Ignore repeated SIGTERMs once preemption or shutdown termination is already in flight.
+        if self._preempted or self._terminated:
+            return
         self._preempted = True
         msg = f"Preempted by signal {signum}"
         raise PreemptionError(msg)
@@ -673,7 +695,7 @@ def _build_killswitch_config(
 ) -> E2EKillSwitchConfig | None:
     try:
         return E2EKillSwitchConfig.from_env()
-    except ValueError:
+    except ValueError as exc:
         if dry_run:
             return E2EKillSwitchConfig(
                 api_key="dry-run-key",
@@ -683,12 +705,13 @@ def _build_killswitch_config(
             )
         if allow_no_killswitch:
             logger.warning(
-                "E2E kill-switch env vars missing; continuing because "
-                "--allow-no-killswitch was explicitly set."
+                "E2E kill-switch env vars missing/invalid (%s); continuing because "
+                "--allow-no-killswitch was explicitly set.",
+                exc,
             )
             return None
         msg = (
-            "Missing required E2E kill-switch environment variable(s) in live mode. "
+            f"Invalid or missing E2E kill-switch configuration in live mode ({exc}). "
             "Export E2E_API_KEY, E2E_AUTH_TOKEN, E2E_PROJECT_ID, and E2E_NODE_ID, "
             "or pass --allow-no-killswitch explicitly."
         )
@@ -815,13 +838,21 @@ def _sweep_layer_fd_multipliers(  # noqa: PLR0913
         basis,
         force_backend="exact_dual_jvp",
     ).tangents.to(torch.float64)
-    exact_norm = exact.pow(2).sum().sqrt().clamp_min(1e-12)
+    raw_exact_norm = float(exact.pow(2).sum().sqrt().item())
+    if (
+        not bool(torch.isfinite(exact).all().item())
+        or not math.isfinite(raw_exact_norm)
+        or raw_exact_norm <= 0.0
+    ):
+        return {f"{int(mult)}x": float("inf") for mult in _FD_SWEEP_MULTIPLIERS}
+
+    exact_norm = exact.pow(2).sum().sqrt()
     rms = float(x_input.to(torch.float32).pow(2).mean().sqrt().item())
     x_f32 = x_input.to(torch.float32)
 
     layer_errors: dict[str, float] = {}
     base_step = FD_REL_STEP * max(rms, MIN_RMS_FLOOR)
-    with torch.no_grad():
+    with torch.no_grad(), sdpa_kernel(SDPBackend.MATH):
         for mult in _FD_SWEEP_MULTIPLIERS:
             scaled_ulp = ulp_fd_step(d_model, rms, model_dtype) * (mult / FD_ULP_MULTIPLIER)
             step = max(base_step, scaled_ulp)
@@ -832,9 +863,8 @@ def _sweep_layer_fd_multipliers(  # noqa: PLR0913
                 y_neg = _layer_fn(x_f32 - step * direction).to(torch.float64)
                 fd_cols.append((y_pos - y_neg) / (2.0 * step))
             approx = torch.stack(fd_cols, dim=-1)
-            layer_errors[f"{int(mult)}x"] = float(
-                ((approx - exact).pow(2).sum().sqrt() / exact_norm).item()
-            )
+            rel_err = float(((approx - exact).pow(2).sum().sqrt() / exact_norm).item())
+            layer_errors[f"{int(mult)}x"] = rel_err if math.isfinite(rel_err) else float("inf")
     return layer_errors
 
 
@@ -885,12 +915,17 @@ def run_fd_ulp_sweep(model: nn.Module | None = None) -> dict[str, object]:
             )
             per_layer[layer_name] = layer_errs
             for key, err in layer_errs.items():
-                worst_by_mult[key] = max(worst_by_mult[key], err)
+                if not math.isfinite(err) or not math.isfinite(worst_by_mult[key]):
+                    worst_by_mult[key] = float("inf")
+                else:
+                    worst_by_mult[key] = max(worst_by_mult[key], err)
 
         best = min(worst_by_mult, key=lambda key: worst_by_mult[key])
+        best_err = worst_by_mult[best]
+        ok = math.isfinite(best_err) and best_err < 0.05  # noqa: PLR2004
         return {
             "name": "fd_ulp_sweep",
-            "status": "pass" if worst_by_mult[best] < 0.05 else "fail",  # noqa: PLR2004
+            "status": "pass" if ok else "fail",
             "detail": f"best={best} worst={worst_by_mult} layers={per_layer}",
         }
     finally:
@@ -1083,7 +1118,7 @@ def _eval_and_write_live_record(
     ppl_val: float | None = None
     gsm_val: float | None = None
     hum_val: float | None = None
-    vram_gb = spec.dry_run_vram_gb
+    vram_gb = 0.0
 
     if spec.eval_target == "model_b":
         transformers_mod = importlib.import_module("transformers")
@@ -1147,7 +1182,7 @@ def _eval_and_write_live_record(
 
 def _eval_and_write_anchor(evals_dir: Path, *, eval_bin: str, model_backend: str) -> None:
     anchor_path = evals_dir / "anchor.json"
-    if anchor_path.is_file():
+    if _has_valid_live_anchor(anchor_path):
         return
     transformers_mod = importlib.import_module("transformers")
     auto_tok = cast("object", getattr(transformers_mod, "AutoTokenizer"))  # noqa: B009
@@ -1310,7 +1345,12 @@ def run_v030_batch(  # noqa: C901, PLR0912, PLR0913, PLR0915
                 eval_record_path = (
                     evals_dir / f"{spec.study_id}.json" if require_eval_record else None
                 )
-                if _is_study_completed(study_dir, spec.study_id, eval_record_path=eval_record_path):
+                if _is_study_completed(
+                    study_dir,
+                    spec.study_id,
+                    eval_record_path=eval_record_path,
+                    dry_run=dry_run,
+                ):
                     logger.info("Skipping completed study %s.", spec.study_id)
                     skipped_studies.append(spec.study_id)
                     completed_dirs.append(study_dir)
@@ -1374,6 +1414,16 @@ def run_v030_batch(  # noqa: C901, PLR0912, PLR0913, PLR0915
             if completed_dirs and not preempted:
                 if dry_run:
                     _write_dry_run_eval_records(evals_dir, selected_specs)
+                elif (
+                    require_eval_record
+                    and any(spec.track == 1 for spec in selected_specs)
+                    and not _has_valid_live_anchor(evals_dir / "anchor.json")
+                ):
+                    _eval_and_write_anchor(
+                        evals_dir,
+                        eval_bin=opts.eval_bin,
+                        model_backend=opts.model_backend,
+                    )
                 manifest = build_atlas_bundle(completed_dirs, atlas_dir)
                 atlas_manifest_path = atlas_dir / "manifest.json"
                 leaderboard_path = atlas_dir / "leaderboard.json"
@@ -1402,7 +1452,11 @@ def run_v030_batch(  # noqa: C901, PLR0912, PLR0913, PLR0915
         except PreemptionError:
             preempted = True
         finally:
-            termination_result = watchdog.trigger_once()
+            try:
+                termination_result = watchdog.trigger_once()
+            except PreemptionError:
+                preempted = True
+                termination_result = watchdog.trigger_once()
             zero_resource_audit_checklist()
 
     return V030BatchSummary(

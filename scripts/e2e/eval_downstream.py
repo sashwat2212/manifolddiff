@@ -7,6 +7,7 @@ import json
 import logging
 import math
 import os
+import re
 import subprocess
 import sys
 from collections.abc import Mapping
@@ -45,6 +46,7 @@ _SCRUB_EXACT_KEYS: Final[frozenset[str]] = frozenset(
     }
 )
 _SCRUB_PREFIXES: Final[tuple[str, ...]] = ("E2E_", "R2_")
+_SAFE_TASK_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
 
 @dataclass(frozen=True, slots=True)
@@ -309,6 +311,19 @@ def _validate_eval_bin(eval_bin: str) -> str:
     return clean
 
 
+def _validate_task_name(task: str) -> str:
+    clean_task = task.strip()
+    if not clean_task or "," in clean_task:
+        msg = (
+            f"Each lm_eval task must be a single non-empty task name without commas, got {task!r}."
+        )
+        raise ValueError(msg)
+    if ".." in clean_task or not _SAFE_TASK_RE.fullmatch(clean_task):
+        msg = f"Invalid lm_eval task name {task!r}: must match {_SAFE_TASK_RE.pattern!r}."
+        raise ValueError(msg)
+    return clean_task
+
+
 def _build_task_cmd(
     *,
     task: str,
@@ -317,11 +332,12 @@ def _build_task_cmd(
     opts: LmEvalRunOptions,
 ) -> list[str]:
     eval_bin = _validate_eval_bin(opts.eval_bin)
-    clean_task = task.strip()
-    if not clean_task or "," in clean_task:
-        msg = (
-            f"Each lm_eval task must be a single non-empty task name without commas, got {task!r}."
-        )
+    clean_task = _validate_task_name(task)
+    if opts.num_fewshot_gsm8k < 0:
+        msg = f"num_fewshot_gsm8k must be >= 0, got {opts.num_fewshot_gsm8k}."
+        raise ValueError(msg)
+    if not math.isfinite(opts.timeout_s) or opts.timeout_s <= 0.0:
+        msg = f"timeout_s must be finite and > 0, got {opts.timeout_s}."
         raise ValueError(msg)
     if opts.limit is not None and opts.limit < 1:
         msg = f"limit must be >= 1 when specified, got {opts.limit}."
@@ -393,14 +409,15 @@ def run_lm_eval(  # noqa: PLR0913
     all_raw_files: list[str] = []
 
     for task in opts.tasks:
-        task_out = output_dir / task if len(opts.tasks) > 1 else output_dir
+        clean_task = _validate_task_name(task)
+        task_out = output_dir / clean_task if len(opts.tasks) > 1 else output_dir
         cmd = _build_task_cmd(
-            task=task,
+            task=clean_task,
             model_args=model_args,
             task_output_dir=task_out,
             opts=opts,
         )
-        child_env = _build_task_env(task, env)
+        child_env = _build_task_env(clean_task, env)
 
         if dry_run:
             logger.info(

@@ -890,6 +890,33 @@ def test_run_lm_eval_uses_scrubbed_env_and_parses_results(
         )
 
 
+def test_run_lm_eval_rejects_invalid_tasks_and_parameters(tmp_path: Path) -> None:
+    out_dir = tmp_path / "lm_eval_invalid"
+    with pytest.raises(ValueError, match="Invalid lm_eval task name"):
+        run_lm_eval(
+            model_args="pretrained=Qwen/Qwen2.5-7B-Instruct",
+            output_dir=out_dir,
+            tasks=("../escape", "humaneval"),
+            dry_run=True,
+        )
+    with pytest.raises(ValueError, match="num_fewshot_gsm8k"):
+        run_lm_eval(
+            model_args="pretrained=Qwen/Qwen2.5-7B-Instruct",
+            output_dir=out_dir,
+            tasks=("gsm8k",),
+            num_fewshot_gsm8k=-1,
+            dry_run=True,
+        )
+    with pytest.raises(ValueError, match="timeout_s"):
+        run_lm_eval(
+            model_args="pretrained=Qwen/Qwen2.5-7B-Instruct",
+            output_dir=out_dir,
+            tasks=("gsm8k",),
+            timeout_s=0.0,
+            dry_run=True,
+        )
+
+
 def _write_mock_study_summary(  # noqa: PLR0913
     atlas_dir: Path,
     study_id: str,
@@ -1807,3 +1834,224 @@ def test_v030_live_completion_marker_waits_for_eval_and_resume_checks_eval(
     assert res2.skipped_studies == []
     assert res2.completed_studies == [study_id]
     assert "study_eval_rerun" in events
+
+
+def test_runtime_watchdog_ignores_second_sigterm_during_finally_termination(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    terminate_calls: list[str] = []
+
+    def _terminate_receiving_second_sigterm(
+        cfg: E2EKillSwitchConfig,
+        *,
+        dry_run: bool = False,
+        allow_poweroff_fallback: bool = True,
+    ) -> TerminationResult:
+        _ = (dry_run, allow_poweroff_fallback)
+        # Simulate a second SIGTERM arriving mid-HTTP-DELETE; must NOT abort termination.
+        os.kill(os.getpid(), signal.SIGTERM)
+        terminate_calls.append(cfg.node_id)
+        return TerminationResult(
+            api_terminated=True,
+            attempts=1,
+            status_code=200,
+            poweroff_fallback_triggered=False,
+            message="completed-despite-second-sigterm",
+        )
+
+    def _first_sigterm_during_study(_spec: object, *, seed: int) -> object:
+        _ = seed
+        os.kill(os.getpid(), signal.SIGTERM)
+        msg = "unreachable"
+        raise AssertionError(msg)
+
+    monkeypatch.setenv("E2E_API_KEY", "k")
+    monkeypatch.setenv("E2E_AUTH_TOKEN", "t")
+    monkeypatch.setenv("E2E_PROJECT_ID", "p")
+    monkeypatch.setenv("E2E_NODE_ID", "double-sigterm-node")
+    monkeypatch.setattr(
+        "scripts.e2e.run_v030_quant_study.terminate_e2e_node",
+        _terminate_receiving_second_sigterm,
+    )
+    monkeypatch.setattr(
+        "scripts.e2e.run_v030_quant_study._run_dry_v030_study",
+        _first_sigterm_during_study,
+    )
+
+    summary = run_v030_batch(
+        out_dir=tmp_path / "double_sigterm",
+        study_ids=[V030_STUDY_IDS[0]],
+        dry_run=True,
+        allow_poweroff_fallback=False,
+    )
+    assert summary.preempted is True
+    assert terminate_calls == ["double-sigterm-node"]
+    assert summary.termination_result is not None
+    assert summary.termination_result.message == "completed-despite-second-sigterm"
+
+
+def test_fd_ulp_sweep_fails_closed_on_nan_and_zero_tangents() -> None:
+    class _NaNLayer(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.scale = nn.Parameter(torch.ones(16))
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x * float("nan") * self.scale
+
+    class _ZeroLayer(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.proj = nn.Linear(16, 16)
+            with torch.no_grad():
+                self.proj.weight.zero_()
+                self.proj.bias.zero_()
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return cast("torch.Tensor", self.proj(x))
+
+    class _DegenerateQwen(nn.Module):
+        def __init__(self, layer: nn.Module) -> None:
+            super().__init__()
+            self.config = SimpleNamespace(hidden_size=16)
+            self.model = nn.Module()
+            self.model.layers = nn.ModuleList([layer])
+
+        def forward(self, inputs_embeds: torch.Tensor, *, use_cache: bool = False) -> object:
+            _ = use_cache
+            layers = cast("nn.ModuleList", self.model.layers)
+            return SimpleNamespace(last_hidden_state=layers[0](inputs_embeds))
+
+    nan_res = run_fd_ulp_sweep(_DegenerateQwen(_NaNLayer()).to(torch.bfloat16).eval())
+    assert nan_res["status"] == "fail"
+
+    zero_res = run_fd_ulp_sweep(_DegenerateQwen(_ZeroLayer()).to(torch.bfloat16).eval())
+    assert zero_res["status"] == "fail"
+
+
+def test_v030_live_resume_rejects_dry_run_artifacts_and_restores_missing_anchor(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    out_dir = tmp_path / "dry_then_live"
+    study_id = V030_STUDY_IDS[0]
+    track2_id = "qwen7b-math-vs-r1-distill"
+
+    # First run dry-run into out_dir (creates dry_run=True markers and eval JSONs).
+    dry_res = run_v030_batch(
+        out_dir=out_dir,
+        study_ids=[study_id],
+        dry_run=True,
+        allow_poweroff_fallback=False,
+    )
+    assert dry_res.completed_studies == [study_id]
+
+    live_events: list[str] = []
+
+    def _fake_diff_hf(spec_a: HFModelSpec, spec_b: HFModelSpec, **_kw: object) -> object:
+        sid = str(_kw.get("study_id", study_id))
+        live_events.append(f"diff:{sid}")
+        return _make_mock_diff_report(sid, spec_a, spec_b)
+
+    def _fake_anchor(evals_dir: Path, **_kw: object) -> None:
+        live_events.append("anchor_eval")
+        (evals_dir / "anchor.json").write_text(
+            json.dumps(
+                {
+                    "variant": "bf16-anchor",
+                    "family": "quantization",
+                    "bits": 16.0,
+                    "vram_gb": 15.2,
+                    "wikitext2_ppl": 6.0,
+                    "gsm8k_acc": 90.0,
+                    "humaneval_pass1": 80.0,
+                    "notes": "live-mock",
+                    "dry_run": False,
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    def _fake_live_eval(spec: object, evals_dir: Path, **_kw: object) -> None:
+        sid = str(getattr(spec, "study_id", study_id))
+        live_events.append(f"eval:{sid}")
+        (evals_dir / f"{sid}.json").write_text(
+            json.dumps(
+                {
+                    "study_id": sid,
+                    "variant": "nf4-bnb",
+                    "family": "quantization",
+                    "bits": 4.0,
+                    "vram_gb": 5.4,
+                    "wikitext2_ppl": 6.5,
+                    "gsm8k_acc": 80.0,
+                    "humaneval_pass1": 70.0,
+                    "notes": "live-mock",
+                    "dry_run": False,
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    monkeypatch.setattr("scripts.e2e.run_v030_quant_study.diff_hf_models", _fake_diff_hf)
+    monkeypatch.setattr("scripts.e2e.run_v030_quant_study._eval_and_write_anchor", _fake_anchor)
+    monkeypatch.setattr(
+        "scripts.e2e.run_v030_quant_study._eval_and_write_live_record",
+        _fake_live_eval,
+    )
+
+    # Live run against the same out_dir MUST NOT skip dry-run artifacts.
+    live_res1 = run_v030_batch(
+        out_dir=out_dir,
+        study_ids=[study_id],
+        dry_run=False,
+        skip_prune=True,
+        allow_no_killswitch=True,
+    )
+    assert live_res1.skipped_studies == []
+    assert live_res1.completed_studies == [study_id]
+    assert live_events[:3] == [f"diff:{study_id}", "anchor_eval", f"eval:{study_id}"]
+
+    # Deleting anchor.json when all Track 1 studies are completed must regenerate anchor.json.
+    (out_dir / "evals" / "anchor.json").unlink()
+    live_events.clear()
+    live_res2 = run_v030_batch(
+        out_dir=out_dir,
+        study_ids=[study_id],
+        dry_run=False,
+        skip_prune=True,
+        allow_no_killswitch=True,
+    )
+    assert live_res2.skipped_studies == [study_id]
+    assert live_events == ["anchor_eval"]
+    assert (out_dir / "evals" / "anchor.json").is_file()
+
+    # Corrupting evals/<study_id>.json must prevent resume skip.
+    (out_dir / "evals" / f"{study_id}.json").write_text("{corrupt", encoding="utf-8")
+    live_events.clear()
+    live_res3 = run_v030_batch(
+        out_dir=out_dir,
+        study_ids=[study_id],
+        dry_run=False,
+        skip_prune=True,
+        allow_no_killswitch=True,
+    )
+    assert live_res3.skipped_studies == []
+    assert live_res3.completed_studies == [study_id]
+
+    # Track 2 study (eval_target="none") live eval record must write vram_gb=0.0, not dry_run_vram.
+    monkeypatch.undo()
+    monkeypatch.setattr("scripts.e2e.run_v030_quant_study.diff_hf_models", _fake_diff_hf)
+    track2_out = tmp_path / "track2_live"
+    t2_res = run_v030_batch(
+        out_dir=track2_out,
+        study_ids=[track2_id],
+        dry_run=False,
+        skip_prune=True,
+        allow_no_killswitch=True,
+    )
+    assert t2_res.completed_studies == [track2_id]
+    t2_eval = json.loads((track2_out / "evals" / f"{track2_id}.json").read_text(encoding="utf-8"))
+    assert t2_eval["vram_gb"] == 0.0
+    assert t2_eval["dry_run"] is False
