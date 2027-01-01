@@ -100,6 +100,39 @@ class TestRbfCka:
         const = torch.zeros((10, 4), dtype=torch.float64)
         assert rbf_cka(const, x) == 0.0
 
+    def test_large_bandwidth_converges_to_linear_cka_and_rejects_nonfinite_sigma(self) -> None:
+        x = _random_representations(28, 8, seed=17)
+        y = _random_representations(28, 6, seed=19)
+
+        # Kornblith et al. (2019): as sigma -> inf, double-centered RBF Gram -> Linear CKA
+        lin = linear_cka(x, y)
+        rbf_wide = rbf_cka(x, y, sigma=1e4)
+        assert rbf_wide == pytest.approx(lin, abs=1e-6)
+
+        with pytest.raises(ValueError, match=r"strictly positive and finite"):
+            rbf_cka(x, y, sigma=math.nan)
+        with pytest.raises(ValueError, match=r"strictly positive and finite"):
+            rbf_cka(x, y, sigma=math.inf)
+
+
+def test_extrinsic_baselines_invariant_under_shared_sample_permutation() -> None:
+    x = _random_representations(24, 9, seed=23)
+    y = _random_representations(24, 7, seed=29)
+    gen = torch.Generator().manual_seed(31)
+    perm = torch.randperm(24, generator=gen)
+
+    x_perm = x[perm]
+    y_perm = y[perm]
+
+    assert linear_cka(x, y) == pytest.approx(linear_cka(x_perm, y_perm), abs=1e-12)
+    assert rbf_cka(x, y) == pytest.approx(rbf_cka(x_perm, y_perm), abs=1e-12)
+    assert rsa_similarity(x, y, method="pearson") == pytest.approx(
+        rsa_similarity(x_perm, y_perm, method="pearson"), abs=1e-12
+    )
+    assert rsa_similarity(x, y, method="spearman") == pytest.approx(
+        rsa_similarity(x_perm, y_perm, method="spearman"), abs=1e-12
+    )
+
 
 class TestRsaSimilarity:
     @pytest.mark.parametrize("method", ["spearman", "pearson"])
